@@ -8,14 +8,31 @@ Singleton {
     id: root
 
     readonly property string homeDir: Quickshell.env("HOME") || ""
+    readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (homeDir + "/.config")
     readonly property string dataHome: Quickshell.env("XDG_DATA_HOME") || (homeDir + "/.local/share")
     readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
+    readonly property string defaultsFilePath: configHome + "/knit/defaults.json"
     readonly property string userActiveDir: dataHome + "/knit/active"
     readonly property string stateFilePath: stateHome + "/knit/state.json"
     readonly property string overlayStatusPath: stateHome + "/knit/overlay.json"
     readonly property string overlayPrefsPath: userActiveDir + "/prefs.json"
-    readonly property string defaultLightWallpaper: Quickshell.env("KNIT_LIGHT_WALLPAPER") || ""
-    readonly property string defaultDarkWallpaper: Quickshell.env("KNIT_DARK_WALLPAPER") || ""
+    readonly property string defaultLightWallpaper: Quickshell.env("KNIT_LIGHT_WALLPAPER") || _defaultFileLightWallpaper
+    readonly property string defaultDarkWallpaper: Quickshell.env("KNIT_DARK_WALLPAPER") || _defaultFileDarkWallpaper
+
+    // Read-only declarative defaults written by Home Manager (~/.config/knit/defaults.json).
+    FileView {
+        id: defaultsFile
+        path: root.defaultsFilePath
+        preload: true
+        printErrors: false
+        watchChanges: true
+        onLoaded: root._parseDefaults()
+        onLoadFailed: {
+            root._defaultFileLightWallpaper = "";
+            root._defaultFileDarkWallpaper = "";
+        }
+        onFileChanged: reload()
+    }
 
     // Mutable runtime state (quick polarity & wallpaper toggles, outside snapshot history).
     FileView {
@@ -72,6 +89,8 @@ Singleton {
         id: themeSync
     }
 
+    property string _defaultFileLightWallpaper: ""
+    property string _defaultFileDarkWallpaper: ""
     property var _userWidgets: []
     property bool _hasDaemonOverlay: false
     property bool _daemonPreviewing: false
@@ -109,12 +128,12 @@ Singleton {
 
     // Default frosted editorial theme tokens (Light & Dark)
     readonly property color surface: isLight
-        ? Qt.rgba(0.95, 0.97, 1.0, 0.26)
-        : Qt.rgba(0.76, 0.80, 0.88, 0.13)
+        ? Qt.rgba(0.96, 0.95, 0.93, 0.62)
+        : Qt.rgba(0.09, 0.09, 0.11, 0.74)
 
     readonly property color surfaceElevated: isLight
-        ? Qt.rgba(0.94, 0.97, 1.0, 0.40)
-        : Qt.rgba(0.10, 0.12, 0.16, 0.58)
+        ? Qt.rgba(0.96, 0.95, 0.93, 0.80)
+        : Qt.rgba(0.10, 0.10, 0.12, 0.84)
 
     // High-legibility warm overlay surface for reading-heavy dialogs (e.g. PromptBar)
     readonly property color surfaceOverlay: isLight
@@ -136,8 +155,8 @@ Singleton {
     readonly property color inkOnAccent: isLight ? "#FBF9F6" : "#181512"
 
     readonly property color glassSheenTop: isLight
-        ? Qt.rgba(1.0, 1.0, 1.0, 0.14)
-        : Qt.rgba(0.90, 0.94, 1.0, 0.09)
+        ? Qt.rgba(1.0, 1.0, 1.0, 0.18)
+        : Qt.rgba(0.96, 0.94, 0.90, 0.05)
 
     readonly property color surfaceHover: isLight
         ? Qt.rgba(0.08, 0.09, 0.11, 0.08)
@@ -148,8 +167,8 @@ Singleton {
         : Qt.rgba(0.95, 0.96, 1.0, 0.15)
 
     readonly property color hairline: isLight
-        ? Qt.rgba(1.0, 1.0, 1.0, 0.34)
-        : Qt.rgba(0.92, 0.95, 1.0, 0.20)
+        ? Qt.rgba(0.12, 0.11, 0.10, 0.14)
+        : Qt.rgba(0.95, 0.92, 0.87, 0.16)
 
     readonly property color dividerColor: isLight
         ? Qt.rgba(0.10, 0.10, 0.12, 0.15)
@@ -188,6 +207,25 @@ Singleton {
     readonly property int animFast: 130
     readonly property int animMedium: 220
     readonly property int animSlow: 300
+
+    function _parseDefaults(): void {
+        try {
+            const raw = defaultsFile.text();
+            if (!raw || raw.trim().length === 0) {
+                root._defaultFileLightWallpaper = "";
+                root._defaultFileDarkWallpaper = "";
+                return;
+            }
+            const parsed = JSON.parse(raw);
+            root._defaultFileLightWallpaper = (parsed && typeof parsed.lightWallpaper === "string") ? parsed.lightWallpaper : "";
+            root._defaultFileDarkWallpaper = (parsed && typeof parsed.darkWallpaper === "string") ? parsed.darkWallpaper : "";
+            root.syncSystemTheme();
+        } catch (e) {
+            console.warn("knit: failed to parse defaults.json:", e);
+            root._defaultFileLightWallpaper = "";
+            root._defaultFileDarkWallpaper = "";
+        }
+    }
 
     function _parseOverlayPrefs(): void {
         try {

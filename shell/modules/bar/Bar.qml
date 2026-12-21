@@ -296,6 +296,142 @@ PanelWindow {
                 }
             }
 
+            // Quiet streaming status pill while an ACP turn is active.
+            Item {
+                visible: Agent.busy
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: busyRow.implicitWidth + 14
+                implicitHeight: 24
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusSm
+                    color: busyMouse.containsMouse ? Theme.surfaceHover : Theme.accentSoft
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
+                }
+
+                Row {
+                    id: busyRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 5
+                        height: 5
+                        radius: 2.5
+                        color: Theme.accent
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: Agent.statusText || "Working…"
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.textXs
+                        color: Theme.accent
+                        elide: Text.ElideRight
+                        width: Math.min(implicitWidth, 160)
+                    }
+                }
+
+                MouseArea {
+                    id: busyMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: ShellState.setPromptOpen(true)
+                }
+            }
+
+            // Quiet preview pill: "Previewing · Keep | Undo".
+            Item {
+                visible: !Agent.busy && Theme.previewing
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: previewRow.implicitWidth + 14
+                implicitHeight: 24
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusSm
+                    color: Theme.surfaceHover
+                    border.width: 1
+                    border.color: Theme.dividerColor
+                }
+
+                Row {
+                    id: previewRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Previewing"
+                        font.family: Theme.fontSerif
+                        font.italic: true
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkSecondary
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "·"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Keep"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        font.weight: Font.Medium
+                        color: keepBarMouse.containsMouse ? Theme.inkPrimary : Theme.accent
+
+                        MouseArea {
+                            id: keepBarMouse
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Agent.overlayAction("keep", "")
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "|"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Undo"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        color: undoBarMouse.containsMouse ? Theme.inkPrimary : Theme.inkSecondary
+
+                        MouseArea {
+                            id: undoBarMouse
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Agent.overlayAction("undo", "")
+                        }
+                    }
+                }
+            }
+
+            Divider {
+                anchors.verticalCenter: parent.verticalCenter
+                vertical: true
+                visible: Agent.busy || Theme.previewing
+            }
+
             Item {
                 visible: Audio.hasAudio
                 anchors.verticalCenter: parent.verticalCenter

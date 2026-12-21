@@ -48,6 +48,7 @@ in {
       qt6.qtsvg
       qt6.qtdeclarative
       grim
+      wl-clipboard
       inter
       ibm-plex
     ];

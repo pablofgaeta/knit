@@ -6,25 +6,42 @@ Singleton {
     id: root
 
     property bool drawerOpen: false
+    property bool promptOpen: false
     property bool barVisible: true
 
     function toggleDrawer(): void {
-        drawerOpen = !drawerOpen;
+        setDrawerOpen(!drawerOpen);
     }
 
     function setDrawerOpen(open: bool): void {
         drawerOpen = open;
+        if (open)
+            promptOpen = false;
+    }
+
+    function togglePrompt(): void {
+        setPromptOpen(!promptOpen);
+    }
+
+    function setPromptOpen(open: bool): void {
+        promptOpen = open;
+        if (open)
+            drawerOpen = false;
     }
 
     function toggleBar(): void {
         barVisible = !barVisible;
-        if (!barVisible)
+        if (!barVisible) {
             drawerOpen = false;
+            promptOpen = false;
+        }
     }
 
     function setBarVisible(visible: bool): void {
         barVisible = visible;
-        if (!barVisible)
+        if (!visible) {
             drawerOpen = false;
+            promptOpen = false;
+        }
     }
 }

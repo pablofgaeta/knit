@@ -11,6 +11,7 @@ Singleton {
     readonly property int minWorkspaces: 5
 
     readonly property int focusedWorkspaceId: Hyprland.focusedWorkspace?.id ?? 1
+    readonly property string focusedMonitor: Hyprland.focusedMonitor?.name ?? ""
 
     function formatAppName(raw: string): string {
         if (!raw)

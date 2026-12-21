@@ -385,6 +385,27 @@ PanelWindow {
                     Item { Layout.fillWidth: true }
 
                     Text {
+                        text: "Ask"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        color: askMouse.containsMouse ? Theme.inkPrimary : Theme.accent
+
+                        MouseArea {
+                            id: askMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: ShellState.setPromptOpen(true)
+                        }
+                    }
+
+                    Text {
+                        text: "·"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
                         text: "Reload"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs

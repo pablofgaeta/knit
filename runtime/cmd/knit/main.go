@@ -371,34 +371,65 @@ func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
 	return askDirectACP(sigCtx, layout, promptText, images)
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
 type stdinLine struct {
 	text string
 	err  error
 }
 
 type linePromptReader struct {
-	mu    sync.Mutex
-	r     io.Reader
-	once  sync.Once
-	lines chan stdinLine
+	mu        sync.Mutex
+	r         io.Reader
+	startOnce sync.Once
+	closeOnce sync.Once
+	done      chan struct{}
+	lines     chan stdinLine
 }
 
 func newLinePromptReader(r io.Reader) *linePromptReader {
-	return &linePromptReader{r: r}
+	return &linePromptReader{
+		r:    r,
+		done: make(chan struct{}),
+	}
+}
+
+func (p *linePromptReader) Close() {
+	p.closeOnce.Do(func() {
+		close(p.done)
+	})
 }
 
 func (p *linePromptReader) readLine(ctx context.Context) (string, error) {
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	p.once.Do(func() {
+	select {
+	case <-p.done:
+		return "", io.EOF
+	default:
+	}
+	p.startOnce.Do(func() {
 		p.lines = make(chan stdinLine)
 		go func() {
 			defer close(p.lines)
 			br := bufio.NewReader(p.r)
 			for {
 				line, err := br.ReadString('\n')
-				p.lines <- stdinLine{text: line, err: err}
+				select {
+				case p.lines <- stdinLine{text: line, err: err}:
+				case <-p.done:
+					return
+				}
 				if err != nil {
 					return
 				}
@@ -408,6 +439,8 @@ func (p *linePromptReader) readLine(ctx context.Context) (string, error) {
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-p.done:
+		return "", io.EOF
 	case res, ok := <-p.lines:
 		if !ok {
 			return "", io.EOF
@@ -424,6 +457,8 @@ func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []stri
 }
 
 func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout, stderr io.Writer, text string, images []string) error {
+	stderr = &lockedWriter{w: stderr}
+
 	var writeMu sync.Mutex
 	writeCmd := func(cmd daemon.Command, timeout time.Duration) error {
 		payload, err := json.Marshal(cmd)
@@ -444,7 +479,7 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 		Type:   "prompt",
 		Text:   text,
 		Images: images,
-	}, 0); err != nil {
+	}, 2*time.Second); err != nil {
 		return err
 	}
 
@@ -497,6 +532,7 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 
 	defer func() {
 		cancelAllPerms()
+		promptReader.Close()
 		permWG.Wait()
 		close(done)
 		_ = conn.Close()
@@ -540,7 +576,15 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 				if ev.PendingPermission != nil && ev.PendingPermission.RequestID != "" {
 					stillPending[ev.PendingPermission.RequestID] = true
 				}
+				hasPending := len(ev.PendingPermissions) > 0 || ev.PendingPermission != nil
 				for id, cancelFn := range pendingPerms {
+					if strings.HasPrefix(id, "anon-") {
+						if !hasPending {
+							cancelFn()
+							delete(pendingPerms, id)
+						}
+						continue
+					}
 					if !stillPending[id] {
 						cancelFn()
 						delete(pendingPerms, id)
@@ -571,7 +615,7 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 						RequestID: ev.RequestID,
 						OptionID:  optID,
 						Cancelled: cancelled,
-					}, 0)
+					}, 500*time.Millisecond)
 				}(pCtx, ev)
 
 			case "prompt_done":
@@ -612,10 +656,12 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 	}
 
 	promptReader := newLinePromptReader(os.Stdin)
+	defer promptReader.Close()
+	safeStderr := &lockedWriter{w: os.Stderr}
 	client, err := acp.NewClient(acp.ClientOptions{
 		Transport: tr,
 		OnUpdate: func(u acp.SessionUpdate) {
-			printSessionUpdate(os.Stdout, os.Stderr, &u)
+			printSessionUpdate(os.Stdout, safeStderr, &u)
 		},
 		OnPermission: func(pCtx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
 			reqCtx, cancel := context.WithCancel(pCtx)
@@ -624,7 +670,7 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 				stop()
 				cancel()
 			}()
-			optID, cancelled := promptTerminalPermission(reqCtx, promptReader, os.Stderr, &req.ToolCall, req.Options)
+			optID, cancelled := promptTerminalPermission(reqCtx, promptReader, safeStderr, &req.ToolCall, req.Options)
 			if cancelled || optID == "" {
 				return acp.CancelPermission(), nil
 			}

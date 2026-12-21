@@ -183,6 +183,9 @@ type Server struct {
 	clientsClosed bool
 	clients       map[*clientConn]struct{}
 
+	// Lock ordering: broadcastMu -> stateMu -> clientsMu.
+	broadcastMu sync.Mutex
+
 	stateMu        sync.Mutex
 	closed         bool
 	sessionGen     uint64
@@ -268,7 +271,7 @@ func (s *Server) NotifyWatchdog(kind, recovery, stderrTail string) {
 		Recovery:   recovery,
 		StderrTail: stderrTail,
 	})
-	s.broadcast(s.snapshotState())
+	s.broadcastState()
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
@@ -327,7 +330,9 @@ func readBoundedLine(r *bufio.Reader, limit int) ([]byte, bool, error) {
 func (s *Server) handleCommand(ctx context.Context, cc *clientConn, cmd Command) {
 	switch cmd.Type {
 	case "status":
+		s.broadcastMu.Lock()
 		cc.send(s.snapshotState())
+		s.broadcastMu.Unlock()
 
 	case "prompt":
 		s.startPrompt(ctx, cc, cmd.Text, cmd.Images)
@@ -342,14 +347,14 @@ func (s *Server) handleCommand(ctx context.Context, cc *clientConn, cmd Command)
 
 	case "reset":
 		s.resetSession()
-		s.broadcast(s.snapshotState())
+		s.broadcastState()
 
 	case "overlay":
 		if err := s.handleOverlay(ctx, cmd.Action, cmd.Message); err != nil {
 			cc.send(Event{Type: "error", Error: err.Error()})
 			return
 		}
-		s.broadcast(s.snapshotState())
+		s.broadcastState()
 
 	default:
 		cc.send(Event{Type: "error", Error: fmt.Sprintf("unknown command type %q", cmd.Type)})
@@ -392,7 +397,7 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 	s.promptCancel = cancel
 	s.stateMu.Unlock()
 
-	s.broadcast(s.snapshotState())
+	s.broadcastState()
 
 	s.wg.Add(1)
 	go func() {
@@ -409,7 +414,7 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 
 		client, sessionID, gen, promptErr = s.ensureSession(promptCtx)
 		if promptErr == nil {
-			s.broadcast(s.snapshotState())
+			s.broadcastState()
 			s.broadcast(Event{
 				Type:       "prompt_started",
 				SessionID:  sessionID,
@@ -458,7 +463,7 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 			doneEv.Error = promptErr.Error()
 		}
 		s.broadcast(doneEv)
-		s.broadcast(s.snapshotState())
+		s.broadcastState()
 	}()
 }
 
@@ -650,9 +655,11 @@ func (s *Server) onAgentPermission(gen uint64, ctx context.Context, req acp.Perm
 		Options:   req.Options,
 	}
 
+	s.broadcastMu.Lock()
 	s.stateMu.Lock()
 	if s.sessionGen != gen || s.closed {
 		s.stateMu.Unlock()
+		s.broadcastMu.Unlock()
 		return acp.CancelPermission(), nil
 	}
 	s.pendingPerms[reqID] = &permWaiter{seq: seq, info: info, ch: ch}
@@ -666,16 +673,17 @@ func (s *Server) onAgentPermission(gen uint64, ctx context.Context, req acp.Perm
 		Options:   req.Options,
 	})
 	s.broadcast(s.snapshotState())
+	s.broadcastMu.Unlock()
 
 	select {
 	case resp := <-ch:
-		s.broadcast(s.snapshotState())
+		s.broadcastState()
 		return resp, nil
 	case <-ctx.Done():
 		s.stateMu.Lock()
 		delete(s.pendingPerms, reqID)
 		s.stateMu.Unlock()
-		s.broadcast(s.snapshotState())
+		s.broadcastState()
 		return acp.CancelPermission(), nil
 	}
 }
@@ -767,6 +775,12 @@ func (s *Server) handleOverlay(ctx context.Context, action, message string) erro
 		s.cfg.OnOverlayChanged(ctx)
 	}
 	return nil
+}
+
+func (s *Server) broadcastState() {
+	s.broadcastMu.Lock()
+	defer s.broadcastMu.Unlock()
+	s.broadcast(s.snapshotState())
 }
 
 func (s *Server) snapshotState() Event {

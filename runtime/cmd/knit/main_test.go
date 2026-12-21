@@ -25,6 +25,7 @@ func TestPromptTerminalPermissionConcurrentSerialization(t *testing.T) {
 	defer pw.Close()
 
 	reader := newLinePromptReader(pr)
+	defer reader.Close()
 	var stderr bytes.Buffer
 	opts := []acp.PermissionOption{
 		{OptionID: "allow-once", Name: "Allow once"},
@@ -223,5 +224,59 @@ func TestAskViaDaemonCancelDoesNotWritePermission(t *testing.T) {
 	}
 	if sawPerm {
 		t.Fatalf("expected no permission command after context cancellation")
+	}
+}
+
+func TestAskViaDaemonConcurrentToolUpdateAndPermissionNoRace(t *testing.T) {
+	t.Parallel()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	stdinR, stdinW := io.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		r := bufio.NewReader(serverConn)
+		_, _ = r.ReadBytes('\n') // initial prompt
+
+		writeEv := func(ev daemon.Event) {
+			b, _ := json.Marshal(ev)
+			_, _ = serverConn.Write(append(b, '\n'))
+		}
+
+		// Trigger permission prompt (writes to stderr on permission goroutine)
+		// concurrently with tool_call updates (writes to stderr on main loop).
+		writeEv(daemon.Event{
+			Type:      "permission_request",
+			RequestID: "perm-race",
+			ToolCall:  &acp.PermissionToolCall{Title: "edit file"},
+			Options:   []acp.PermissionOption{{OptionID: "allow", Name: "Allow"}},
+		})
+		for range 5 {
+			writeEv(daemon.Event{
+				Type: "update",
+				Update: &acp.SessionUpdate{
+					Kind:  "tool_call",
+					Title: "reading theme.qml",
+				},
+			})
+		}
+		writeEv(daemon.Event{Type: "state", Busy: true})
+		writeEv(daemon.Event{Type: "prompt_done"})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := askViaDaemonIO(ctx, clientConn, stdinR, &stdout, &stderr, "check theme", nil); err != nil {
+		t.Fatalf("askViaDaemonIO returned error: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "[tool] reading theme.qml") {
+		t.Fatalf("expected tool_call output in stderr, got %q", stderr.String())
 	}
 }

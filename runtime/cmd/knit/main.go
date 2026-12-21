@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -369,67 +371,219 @@ func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
 	return askDirectACP(sigCtx, layout, promptText, images)
 }
 
-func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []string) error {
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancelBytes, _ := json.Marshal(daemon.Command{Type: "cancel"})
-			_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-			_, _ = conn.Write(append(cancelBytes, '\n'))
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
+type stdinLine struct {
+	text string
+	err  error
+}
 
-	cmdBytes, err := json.Marshal(daemon.Command{
+type linePromptReader struct {
+	mu    sync.Mutex
+	r     io.Reader
+	once  sync.Once
+	lines chan stdinLine
+}
+
+func newLinePromptReader(r io.Reader) *linePromptReader {
+	return &linePromptReader{r: r}
+}
+
+func (p *linePromptReader) readLine(ctx context.Context) (string, error) {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	p.once.Do(func() {
+		p.lines = make(chan stdinLine)
+		go func() {
+			defer close(p.lines)
+			br := bufio.NewReader(p.r)
+			for {
+				line, err := br.ReadString('\n')
+				p.lines <- stdinLine{text: line, err: err}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res, ok := <-p.lines:
+		if !ok {
+			return "", io.EOF
+		}
+		if res.err != nil && res.text == "" {
+			return "", res.err
+		}
+		return res.text, nil
+	}
+}
+
+func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []string) error {
+	return askViaDaemonIO(ctx, conn, os.Stdin, os.Stdout, os.Stderr, text, images)
+}
+
+func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout, stderr io.Writer, text string, images []string) error {
+	var writeMu sync.Mutex
+	writeCmd := func(cmd daemon.Command, timeout time.Duration) error {
+		payload, err := json.Marshal(cmd)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if timeout > 0 {
+			_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+		}
+		_, err = conn.Write(append(payload, '\n'))
+		return err
+	}
+
+	if err := writeCmd(daemon.Command{
 		Type:   "prompt",
 		Text:   text,
 		Images: images,
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := conn.Write(append(cmdBytes, '\n')); err != nil {
+	}, 0); err != nil {
 		return err
 	}
 
-	stdin := bufio.NewReader(os.Stdin)
-	reader := bufio.NewReaderSize(conn, 64*1024)
+	type daemonMsg struct {
+		ev  daemon.Event
+		err error
+	}
+
+	done := make(chan struct{})
+	evCh := make(chan daemonMsg, 32)
+	var readWG sync.WaitGroup
+	readWG.Add(1)
+	go func() {
+		defer readWG.Done()
+		defer close(evCh)
+		reader := bufio.NewReaderSize(conn, 64*1024)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(strings.TrimSpace(string(line))) > 0 {
+				var ev daemon.Event
+				if uErr := json.Unmarshal(line, &ev); uErr == nil {
+					select {
+					case evCh <- daemonMsg{ev: ev}:
+					case <-done:
+						return
+					}
+				}
+			}
+			if err != nil {
+				select {
+				case evCh <- daemonMsg{err: err}:
+				case <-done:
+				}
+				return
+			}
+		}
+	}()
+
+	promptReader := newLinePromptReader(stdin)
+	pendingPerms := make(map[string]context.CancelFunc)
+	var permWG sync.WaitGroup
+	permSeq := 0
+
+	cancelAllPerms := func() {
+		for id, cancelFn := range pendingPerms {
+			cancelFn()
+			delete(pendingPerms, id)
+		}
+	}
+
+	defer func() {
+		cancelAllPerms()
+		permWG.Wait()
+		close(done)
+		_ = conn.Close()
+		readWG.Wait()
+	}()
+
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			var ev daemon.Event
-			if uErr := json.Unmarshal(line, &ev); uErr == nil {
-				switch ev.Type {
-				case "update":
-					printSessionUpdate(ev.Update)
-				case "permission_request":
-					optID, cancelled := promptTerminalPermission(ctx, stdin, ev.ToolCall, ev.Options)
-					respBytes, _ := json.Marshal(daemon.Command{
+		select {
+		case <-ctx.Done():
+			cancelAllPerms()
+			permWG.Wait()
+			_ = writeCmd(daemon.Command{Type: "cancel"}, 500*time.Millisecond)
+			return ctx.Err()
+
+		case msg, ok := <-evCh:
+			if !ok {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return io.EOF
+			}
+			if msg.err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return msg.err
+			}
+
+			ev := msg.ev
+			switch ev.Type {
+			case "update":
+				printSessionUpdate(stdout, stderr, ev.Update)
+
+			case "state":
+				stillPending := make(map[string]bool, len(ev.PendingPermissions)+1)
+				for _, p := range ev.PendingPermissions {
+					if p.RequestID != "" {
+						stillPending[p.RequestID] = true
+					}
+				}
+				if ev.PendingPermission != nil && ev.PendingPermission.RequestID != "" {
+					stillPending[ev.PendingPermission.RequestID] = true
+				}
+				for id, cancelFn := range pendingPerms {
+					if !stillPending[id] {
+						cancelFn()
+						delete(pendingPerms, id)
+					}
+				}
+
+			case "permission_request":
+				key := ev.RequestID
+				if key != "" {
+					if _, exists := pendingPerms[key]; exists {
+						continue
+					}
+				} else {
+					permSeq++
+					key = fmt.Sprintf("anon-%d", permSeq)
+				}
+				pCtx, pCancel := context.WithCancel(ctx)
+				pendingPerms[key] = pCancel
+				permWG.Add(1)
+				go func(pCtx context.Context, ev daemon.Event) {
+					defer permWG.Done()
+					optID, cancelled := promptTerminalPermission(pCtx, promptReader, stderr, ev.ToolCall, ev.Options)
+					if pCtx.Err() != nil || ctx.Err() != nil {
+						return
+					}
+					_ = writeCmd(daemon.Command{
 						Type:      "permission",
 						RequestID: ev.RequestID,
 						OptionID:  optID,
 						Cancelled: cancelled,
-					})
-					_, _ = conn.Write(append(respBytes, '\n'))
-				case "prompt_done":
-					fmt.Println()
-					if ev.Error != "" {
-						return errors.New(ev.Error)
-					}
-					return nil
-				case "error":
+					}, 0)
+				}(pCtx, ev)
+
+			case "prompt_done":
+				fmt.Fprintln(stdout)
+				if ev.Error != "" {
 					return errors.New(ev.Error)
 				}
+				return nil
+
+			case "error":
+				return errors.New(ev.Error)
 			}
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
 		}
 	}
 }
@@ -457,14 +611,20 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 		return err
 	}
 
-	stdin := bufio.NewReader(os.Stdin)
+	promptReader := newLinePromptReader(os.Stdin)
 	client, err := acp.NewClient(acp.ClientOptions{
 		Transport: tr,
 		OnUpdate: func(u acp.SessionUpdate) {
-			printSessionUpdate(&u)
+			printSessionUpdate(os.Stdout, os.Stderr, &u)
 		},
 		OnPermission: func(pCtx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
-			optID, cancelled := promptTerminalPermission(pCtx, stdin, &req.ToolCall, req.Options)
+			reqCtx, cancel := context.WithCancel(pCtx)
+			stop := context.AfterFunc(ctx, cancel)
+			defer func() {
+				stop()
+				cancel()
+			}()
+			optID, cancelled := promptTerminalPermission(reqCtx, promptReader, os.Stderr, &req.ToolCall, req.Options)
 			if cancelled || optID == "" {
 				return acp.CancelPermission(), nil
 			}
@@ -508,52 +668,43 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 	return err
 }
 
-func printSessionUpdate(u *acp.SessionUpdate) {
+func printSessionUpdate(stdout, stderr io.Writer, u *acp.SessionUpdate) {
 	if u == nil {
 		return
 	}
 	switch u.Kind {
 	case "agent_message_chunk":
 		if u.Content != nil && u.Content.Text != "" {
-			fmt.Print(u.Content.Text)
+			fmt.Fprint(stdout, u.Content.Text)
 		}
 	case "tool_call":
 		if u.Title != "" {
-			fmt.Fprintf(os.Stderr, "\n[tool] %s\n", u.Title)
+			fmt.Fprintf(stderr, "\n[tool] %s\n", u.Title)
 		}
 	}
 }
 
-func promptTerminalPermission(ctx context.Context, stdin *bufio.Reader, tc *acp.PermissionToolCall, options []acp.PermissionOption) (string, bool) {
+func promptTerminalPermission(ctx context.Context, pr *linePromptReader, stderr io.Writer, tc *acp.PermissionToolCall, options []acp.PermissionOption) (string, bool) {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return "", true
+	}
+
 	title := "tool call"
 	if tc != nil && tc.Title != "" {
 		title = tc.Title
 	}
-	fmt.Fprintf(os.Stderr, "\nknit: permission requested for %s\n", title)
+	fmt.Fprintf(stderr, "\nknit: permission requested for %s\n", title)
 	for i, opt := range options {
-		fmt.Fprintf(os.Stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.OptionID)
+		fmt.Fprintf(stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.OptionID)
 	}
-	fmt.Fprintf(os.Stderr, "Choose option number (or Enter to cancel): ")
+	fmt.Fprintf(stderr, "Choose option number (or Enter to cancel): ")
 
-	type readRes struct {
-		line string
-		err  error
-	}
-	lineCh := make(chan readRes, 1)
-	go func() {
-		line, err := stdin.ReadString('\n')
-		lineCh <- readRes{line: line, err: err}
-	}()
-
-	var line string
-	select {
-	case <-ctx.Done():
+	line, err := pr.readLine(ctx)
+	if err != nil {
 		return "", true
-	case res := <-lineCh:
-		if res.err != nil {
-			return "", true
-		}
-		line = res.line
 	}
 
 	choice := strings.TrimSpace(line)

@@ -712,6 +712,7 @@ PanelWindow {
                                             width: 52
                                             height: 52
                                             radius: Theme.radiusSm
+                                            color: Theme.surfaceOverlayInner
                                             clip: true
                                             border.width: 1
                                             border.color: Theme.surfaceOverlayBorder

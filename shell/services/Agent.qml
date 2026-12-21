@@ -213,8 +213,9 @@ Singleton {
         root.statusText = "";
         root.pendingPermission = null;
         root._localPromptPending = false;
-        root._cleanupClipFiles(root._clipFiles);
-        root._clipFiles = [];
+        const stale = root._clipFiles.filter(f => root.attachments.indexOf(f) === -1);
+        root._cleanupClipFiles(stale);
+        root._clipFiles = root._clipFiles.filter(f => root.attachments.indexOf(f) !== -1);
     }
 
     function overlayAction(action: string, message: string): void {

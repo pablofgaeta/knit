@@ -35,8 +35,10 @@ PanelWindow {
         : WlrKeyboardFocus.None
 
     onActiveChanged: {
-        if (active)
+        if (active) {
+            contentFlick.contentY = 0;
             drawerFocus.forceActiveFocus();
+        }
     }
 
     FocusScope {
@@ -88,15 +90,21 @@ PanelWindow {
                 anchors.fill: parent
             }
 
-            ColumnLayout {
-                id: contentCol
-                anchors {
-                    top: parent.top
-                    left: parent.left
-                    right: parent.right
-                    margins: Theme.spaceLg
-                }
-                spacing: Theme.spaceMd
+            Flickable {
+                id: contentFlick
+                anchors.fill: parent
+                clip: true
+                contentWidth: width
+                contentHeight: contentCol.implicitHeight + Theme.spaceLg * 2
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+
+                ColumnLayout {
+                    id: contentCol
+                    x: Theme.spaceLg
+                    y: Theme.spaceLg
+                    width: contentFlick.width - Theme.spaceLg * 2
+                    spacing: Theme.spaceMd
 
                 // 1. Editorial masthead
                 ColumnLayout {
@@ -452,6 +460,7 @@ PanelWindow {
                             onClicked: ShellState.setDrawerOpen(false)
                         }
                     }
+                }
                 }
             }
         }

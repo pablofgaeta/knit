@@ -17,7 +17,7 @@ Singleton {
     function setDrawerOpen(open: bool): void {
         drawerOpen = open;
         if (open)
-            promptOpen = false;
+            setPromptOpen(false);
     }
 
     function togglePrompt(): void {
@@ -36,7 +36,7 @@ Singleton {
         barVisible = !barVisible;
         if (!barVisible) {
             drawerOpen = false;
-            promptOpen = false;
+            setPromptOpen(false);
         }
     }
 
@@ -44,7 +44,7 @@ Singleton {
         barVisible = visible;
         if (!visible) {
             drawerOpen = false;
-            promptOpen = false;
+            setPromptOpen(false);
         }
     }
 }

@@ -29,21 +29,23 @@ PanelWindow {
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
 
+    readonly property bool showing: active && !ShellState.pickingFiles
+
     WlrLayershell.namespace: "shell-prompt"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: (active && !ShellState.pickingFiles)
+    WlrLayershell.keyboardFocus: showing
         ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
     function focusPromptLater(): void {
         Qt.callLater(() => {
-            if (root.active && !ShellState.pickingFiles)
+            if (root.showing)
                 promptInput.forceActiveFocus();
         });
     }
 
-    onActiveChanged: {
-        if (active && !ShellState.pickingFiles) {
+    onShowingChanged: {
+        if (showing) {
             promptInput.text = Agent.draftText;
             focusPromptLater();
         }
@@ -85,32 +87,28 @@ PanelWindow {
         fileMode: FileDialog.OpenFiles
         nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif)"]
         onVisibleChanged: {
-            if (!visible && ShellState.pickingFiles) {
+            if (!visible && ShellState.pickingFiles)
                 ShellState.pickingFiles = false;
-                root.focusPromptLater();
-            }
         }
         onAccepted: {
             ShellState.pickingFiles = false;
             for (let i = 0; i < selectedFiles.length; i++)
                 Agent.addAttachment(String(selectedFiles[i]));
-            root.focusPromptLater();
         }
         onRejected: {
             ShellState.pickingFiles = false;
-            root.focusPromptLater();
         }
     }
 
     FocusScope {
         anchors.fill: parent
-        focus: root.active && !ShellState.pickingFiles
+        focus: root.showing
 
         Keys.onEscapePressed: ShellState.setPromptOpen(false)
 
         MouseArea {
             anchors.fill: parent
-            enabled: root.active && !ShellState.pickingFiles
+            enabled: root.showing
             onClicked: ShellState.setPromptOpen(false)
         }
 
@@ -559,15 +557,15 @@ PanelWindow {
                     property bool pinnedToBottom: true
 
                     readonly property real chromeHeight: (Theme.spaceMd * 2)
-                        + inputRow.implicitHeight
+                        + Math.max(inputRow.implicitHeight, inputRow.Layout.preferredHeight)
                         + (attachmentsFlow.visible ? attachmentsFlow.implicitHeight + Theme.spaceSm : 0)
                         + (permissionCard.visible ? permissionCard.implicitHeight + Theme.spaceSm : 0)
                         + (errorBanner.visible ? errorBanner.implicitHeight + Theme.spaceSm : 0)
-                        + (footerRow.visible ? footerRow.implicitHeight + Theme.spaceSm * 2 + 2 : 0)
-                        + Theme.spaceSm * 2 + 2
+                        + (footerRow.visible ? footerRow.implicitHeight + Theme.spaceSm * 2 + 1 : 0)
+                        + Theme.spaceSm * 2 + 1
 
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(contentHeight, Math.max(80, card.maxCardHeight - chromeHeight))
+                    Layout.preferredHeight: Math.min(contentHeight, Math.max(0, card.maxCardHeight - chromeHeight))
                     visible: Agent.messages.count > 0
                     clip: true
                     spacing: Theme.spaceSm

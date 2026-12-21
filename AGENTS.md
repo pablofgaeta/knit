@@ -5,7 +5,7 @@
 - **Core vs. User separation**: `shell/` is immutable Core QML packaged by Nix. User customizations live in `${XDG_DATA_HOME:-$HOME/.local/share}/knit/` (`draft/`, `snapshots/`, and an atomic `active` symlink). Core MUST never be mutated by user-facing agent runs.
 - **Stable Shell API**: User widgets (`widgets/*.qml`) and surface overrides (`overrides/*.qml`) depend ONLY on `Theme`, shared primitives (`Surface`, `Divider`, etc.), and `Services.*`. Mount user-authored QML inside error-isolated `Loader` boundaries so a broken customization cannot take down the rest of the desktop session.
 - **Compositor isolation**: Keep compositor-specific logic confined to `shell/services/Compositor.qml` and `runtime/internal/{inspect,theme}`.
-- **Protocol neutrality**: Studio communicates with coding agents over **ACP** (Agent Client Protocol, JSON-RPC 2.0 over stdio), defaulting to `agy acp` with zero vendor lock-in.
+- **Protocol neutrality**: `knit` communicates with coding agents over **ACP** (Agent Client Protocol, JSON-RPC 2.0 over stdio), defaulting to `agy acp` with zero vendor lock-in.
 
 ## Visual Language
 

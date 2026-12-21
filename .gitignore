@@ -1,0 +1,5 @@
+/result
+/result-*
+*.out
+coverage.txt
+.direnv/

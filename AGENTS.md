@@ -19,3 +19,11 @@
 - Write focused AAA unit/integration tests for every package under `runtime/internal/`.
 - Keep `.qml` and `.lua` as native source files rather than Nix attribute sets: they are Quickshell's and Hyprland's native dynamic config languages, enabling instant hot-reloading and live agent iteration without Nix rebuilds.
 - Run `(cd runtime && go test ./...)`, `nix fmt`, and `nix flake check` before completing changes.
+
+## Review Gate
+
+- Before finishing a feature slice or pushing a PR bookmark, run independent fresh-context read-only review subagent(s) over the changed files (`jj diff`), checking:
+  - Correctness, concurrency, and failure/recovery paths (`go test -race ./...`, socket/symlink safety, QML focus and reactivity).
+  - Architecture invariants above (Core vs. User separation, compositor isolation, protocol neutrality, `Theme`-only tokens).
+  - Test coverage for new failure modes.
+- Fix all P1/P2 findings before pushing and summarize any remaining P3 items in the final report.

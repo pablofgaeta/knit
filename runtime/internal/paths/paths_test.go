@@ -1,6 +1,7 @@
 package paths
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -28,13 +29,36 @@ func TestResolveRespectsXDGEnvVars(t *testing.T) {
 		{"HistoryFile", layout.HistoryFile(), filepath.Join(dataHome, "knit", "history.json")},
 		{"StateFile", layout.StateFile(), filepath.Join(stateHome, "knit", "state.json")},
 		{"OverlayStatusFile", layout.OverlayStatusFile(), filepath.Join(stateHome, "knit", "overlay.json")},
-		{"DevPathFile", layout.DevPathFile(), filepath.Join(runtimeDir, "knit-dev.path")},
-		{"SocketFile", layout.SocketFile(), filepath.Join(runtimeDir, "knit.sock")},
+		{"DevPathFile", layout.DevPathFile(), filepath.Join(runtimeDir, "knit", "knit-dev.path")},
+		{"SocketFile", layout.SocketFile(), filepath.Join(runtimeDir, "knit", "knit.sock")},
 	}
 
 	for _, tc := range cases {
 		if tc.got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
 		}
+	}
+}
+
+func TestEnsurePrivateDirCreates0700AndRejectsSymlink(t *testing.T) {
+	root := t.TempDir()
+	priv := filepath.Join(root, "knit-run")
+	if err := EnsurePrivateDir(priv); err != nil {
+		t.Fatalf("EnsurePrivateDir failed: %v", err)
+	}
+	info, err := os.Lstat(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("got perm %o, want 0700", info.Mode().Perm())
+	}
+
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(priv, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsurePrivateDir(link); err == nil {
+		t.Fatal("expected EnsurePrivateDir to reject symlink")
 	}
 }

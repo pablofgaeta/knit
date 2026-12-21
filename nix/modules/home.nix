@@ -7,6 +7,7 @@ self: {
   cfg = config.programs.knit;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.knit;
   shellSource = ../../shell;
+  escapeSystemdEnv = s: builtins.replaceStrings ["\\" "\"" "%"] ["\\\\" "\\\"" "%%"] s;
 in {
   options.programs.knit = {
     enable = lib.mkEnableOption "knit desktop shell";
@@ -60,15 +61,18 @@ in {
         Description = "knit Quickshell desktop environment";
         After = ["graphical-session.target"];
         PartOf = ["graphical-session.target"];
+        StartLimitIntervalSec = 60;
+        StartLimitBurst = 3;
         X-Restart-Triggers = ["${shellSource}"];
       };
       Service = {
         ExecStart = "${cfg.package}/bin/knit run";
         Environment =
-          lib.optional (cfg.lightWallpaper != "") "KNIT_LIGHT_WALLPAPER=${cfg.lightWallpaper}"
-          ++ lib.optional (cfg.darkWallpaper != "") "KNIT_DARK_WALLPAPER=${cfg.darkWallpaper}";
+          lib.optional (cfg.lightWallpaper != "") "\"KNIT_LIGHT_WALLPAPER=${escapeSystemdEnv cfg.lightWallpaper}\""
+          ++ lib.optional (cfg.darkWallpaper != "") "\"KNIT_DARK_WALLPAPER=${escapeSystemdEnv cfg.darkWallpaper}\"";
         Restart = "on-failure";
         RestartSec = 1;
+        RestartPreventExitStatus = 2;
       };
       Install.WantedBy = ["graphical-session.target"];
     };

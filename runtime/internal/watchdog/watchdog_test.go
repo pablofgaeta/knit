@@ -7,12 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type fakeStep struct {
-	stderr string
-	err    error
-	block  chan struct{}
+	stderr       string
+	err          error
+	block        chan struct{}
+	ignoreTerm   bool
+	killUnblocks bool
 }
 
 type fakeProcess struct {
@@ -33,7 +36,7 @@ func (p *fakeProcess) Terminate() error {
 	p.mu.Lock()
 	p.terminated = true
 	p.mu.Unlock()
-	if p.step.block != nil {
+	if p.step.block != nil && !p.step.ignoreTerm {
 		select {
 		case <-p.step.block:
 		default:
@@ -47,7 +50,14 @@ func (p *fakeProcess) Kill() error {
 	p.mu.Lock()
 	p.killed = true
 	p.mu.Unlock()
-	return p.Terminate()
+	if p.step.block != nil {
+		select {
+		case <-p.step.block:
+		default:
+			close(p.step.block)
+		}
+	}
+	return nil
 }
 
 type fakeLauncher struct {
@@ -173,7 +183,7 @@ func TestRunCrashLoopTriggersRecoveryAndRestartsWithStderrTail(t *testing.T) {
 	}
 }
 
-func TestRunSpacedCrashesOutsideWindowDoNotTriggerRecovery(t *testing.T) {
+func TestRunSpacedCrashesResetBackoffAndDoNotTriggerRecovery(t *testing.T) {
 	crashErr := errors.New("exit status 1")
 	launcher := &fakeLauncher{
 		steps: []fakeStep{
@@ -186,11 +196,16 @@ func TestRunSpacedCrashesOutsideWindowDoNotTriggerRecovery(t *testing.T) {
 
 	now := time.Unix(1000, 0)
 	recoverCalls := 0
+	var sleeps []time.Duration
 	sup := Supervisor{
 		Launcher:       launcher,
 		CrashThreshold: 3,
 		CrashWindow:    10 * time.Second,
-		Sleep:          noopSleep,
+		RestartBackoff: 500 * time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
 		Now: func() time.Time {
 			now = now.Add(15 * time.Second)
 			return now
@@ -207,9 +222,14 @@ func TestRunSpacedCrashesOutsideWindowDoNotTriggerRecovery(t *testing.T) {
 	if recoverCalls != 0 {
 		t.Fatalf("expected 0 recover calls for spaced crashes, got %d", recoverCalls)
 	}
+	for i, d := range sleeps {
+		if d != 500*time.Millisecond {
+			t.Fatalf("sleep[%d] = %s, want reset base backoff 500ms", i, d)
+		}
+	}
 }
 
-func TestRunUnrecoverableCrashLoopReturnsError(t *testing.T) {
+func TestRunUnrecoverableCrashLoopWrapsErrCrashLoop(t *testing.T) {
 	crashErr := errors.New("exit status 1")
 	recErr := errors.New("nothing to recover")
 	launcher := &fakeLauncher{
@@ -236,21 +256,22 @@ func TestRunUnrecoverableCrashLoopReturnsError(t *testing.T) {
 	}
 
 	err := sup.Run(context.Background())
-	if !errors.Is(err, recErr) {
-		t.Fatalf("expected error wrapping %v, got %v", recErr, err)
+	if !errors.Is(err, recErr) || !errors.Is(err, ErrCrashLoop) {
+		t.Fatalf("expected error wrapping both ErrCrashLoop and %v, got %v", recErr, err)
 	}
 }
 
-func TestRunContextCancelTerminatesChildCleanly(t *testing.T) {
+func TestRunContextCancelTerminatesChildAndFallsBackToKill(t *testing.T) {
 	block := make(chan struct{})
 	launcher := &fakeLauncher{
-		steps: []fakeStep{{block: block}},
+		steps: []fakeStep{{block: block, ignoreTerm: true}},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sup := Supervisor{
-		Launcher: launcher,
-		Sleep:    noopSleep,
+		Launcher:        launcher,
+		ShutdownTimeout: 20 * time.Millisecond,
+		Sleep:           noopSleep,
 		OnEvent: func(ev Event) {
 			if ev.Kind == EventStarted {
 				cancel()
@@ -261,7 +282,17 @@ func TestRunContextCancelTerminatesChildCleanly(t *testing.T) {
 	if err := sup.Run(ctx); err != nil {
 		t.Fatalf("unexpected error on cancel: %v", err)
 	}
-	if len(launcher.procs) != 1 || !launcher.procs[0].terminated {
-		t.Fatalf("expected child process to be terminated on cancel")
+	if len(launcher.procs) != 1 || !launcher.procs[0].terminated || !launcher.procs[0].killed {
+		t.Fatalf("expected child process to be terminated then killed on timeout")
+	}
+}
+
+func TestTailBufferPreservesValidUTF8OnOverflow(t *testing.T) {
+	tb := newTailBuffer(8)
+	// Write multi-byte UTF-8 characters exceeding limit.
+	_, _ = tb.Write([]byte("éééééé"))
+	got := tb.String()
+	if !utf8.ValidString(got) {
+		t.Fatalf("tailBuffer produced invalid UTF-8: %q", got)
 	}
 }

@@ -262,3 +262,97 @@ func TestRecoverRollsBackBadSnapshotAndErrorsAtBase(t *testing.T) {
 		t.Fatalf("expected ErrNothingToRecover, got %v", err)
 	}
 }
+
+func TestKeepPreservesPermissionsAndInternalSymlinksAndRejectsEscape(t *testing.T) {
+	store, layout := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptPath := filepath.Join(layout.DraftDir(), "widgets", "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	internalLink := filepath.Join(layout.DraftDir(), "widgets", "link.sh")
+	if err := os.Symlink("run.sh", internalLink); err != nil {
+		t.Fatal(err)
+	}
+
+	snapID, err := store.Keep(ctx, "with script and internal symlink")
+	if err != nil {
+		t.Fatalf("Keep failed: %v", err)
+	}
+
+	copiedScript := filepath.Join(layout.SnapshotsDir(), snapID, "widgets", "run.sh")
+	info, err := os.Stat(copiedScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable bit preserved, got %o", info.Mode().Perm())
+	}
+
+	copiedLink := filepath.Join(layout.SnapshotsDir(), snapID, "widgets", "link.sh")
+	target, err := os.Readlink(copiedLink)
+	if err != nil || target != "run.sh" {
+		t.Fatalf("expected preserved symlink -> run.sh, got %q err=%v", target, err)
+	}
+
+	// External symlink escaping draft/ must be rejected.
+	escapeLink := filepath.Join(layout.DraftDir(), "widgets", "escape")
+	if err := os.Symlink("/etc/passwd", escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Keep(ctx, "escaping symlink"); err == nil {
+		t.Fatal("expected Keep to reject symlink escaping draft/")
+	}
+}
+
+func TestCorruptHistoryErrorsInsteadOfErasingHistory(t *testing.T) {
+	store, layout := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.HistoryFile(), []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Keep(ctx, "should fail"); err == nil {
+		t.Fatal("expected Keep to fail on corrupt history.json")
+	}
+
+	// Corrupt path traversal snapshot ID must also fail.
+	if err := os.WriteFile(layout.HistoryFile(), []byte(`{"snapshots":["../draft"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Undo(ctx); err == nil {
+		t.Fatal("expected Undo to reject traversal snapshot ID")
+	}
+}
+
+func TestInitRepairsDanglingActiveSymlink(t *testing.T) {
+	store, layout := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicSymlink(filepath.Join(layout.SnapshotsDir(), "missing-snap"), layout.ActiveLink()); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Init(ctx)
+	if err != nil {
+		t.Fatalf("Init failed to repair dangling symlink: %v", err)
+	}
+	if !st.Initialized {
+		t.Fatalf("expected Initialized=true after repair, got %+v", st)
+	}
+	if _, err := os.Stat(layout.ActiveLink()); err != nil {
+		t.Fatalf("expected valid active link after Init repair: %v", err)
+	}
+}

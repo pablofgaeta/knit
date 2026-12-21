@@ -19,8 +19,12 @@ const (
 	defaultRestartBackoff  = 500 * time.Millisecond
 	defaultMaxBackoff      = 5 * time.Second
 	defaultShutdownTimeout = 3 * time.Second
+	defaultChildWaitDelay  = 1 * time.Second
 	stderrTailLimit        = 4096
 )
+
+// ErrCrashLoop indicates the shell hit an unrecoverable crash loop (used for systemd exit status).
+var ErrCrashLoop = errors.New("unrecoverable crash loop")
 
 // Process represents a running supervised child process.
 type Process interface {
@@ -100,6 +104,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if maxBackoff <= 0 {
 		maxBackoff = defaultMaxBackoff
 	}
+	if maxBackoff < baseBackoff {
+		maxBackoff = baseBackoff
+	}
 	shutdownTimeout := s.ShutdownTimeout
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = defaultShutdownTimeout
@@ -116,9 +123,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		tail := newTailBuffer(stderrTailLimit)
 		stderr := io.Writer(tail)
 		if s.Stderr != nil {
-			stderr = io.MultiWriter(s.Stderr, tail)
+			stderr = &teeTailWriter{tail: tail, forward: s.Stderr}
 		}
 
+		startedAt := s.now()
 		proc, err := launcher.Start(ctx, LaunchConfig{
 			ShellDir: s.ShellDir,
 			Stdout:   s.Stdout,
@@ -127,7 +135,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("start shell: %w", err)
 		}
-		s.emit(Event{Kind: EventStarted, Timestamp: s.now()})
+		s.emit(Event{Kind: EventStarted, Timestamp: startedAt})
 
 		waitCh := make(chan error, 1)
 		go func() {
@@ -146,6 +154,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			return nil
 
 		case err := <-waitCh:
+			// Ignore signal-induced child exits during supervisor shutdown so we never
+			// misclassify a session exit as a crash loop or trigger a false rollback.
+			if ctx.Err() != nil {
+				return nil
+			}
+
 			now := s.now()
 			stderrTail := tail.String()
 			s.emit(Event{
@@ -159,7 +173,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				return nil
 			}
 
-			crashes = append(pruneCrashes(crashes, now, window), now)
+			crashes = pruneCrashes(crashes, now, window)
+			if len(crashes) == 0 || now.Sub(startedAt) > window {
+				backoff = baseBackoff
+			}
+			crashes = append(crashes, now)
+
 			if len(crashes) >= threshold {
 				s.emit(Event{
 					Kind:       EventCrashLoop,
@@ -170,7 +189,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				crashes = nil
 
 				if s.Recover == nil {
-					return fmt.Errorf("crash loop detected (%d crashes within %s): %w", threshold, window, err)
+					return fmt.Errorf("%w (%d crashes within %s): %v", ErrCrashLoop, threshold, window, err)
 				}
 
 				desc, recErr := s.Recover(ctx, stderrTail)
@@ -181,7 +200,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 						Err:        recErr,
 						StderrTail: stderrTail,
 					})
-					return fmt.Errorf("crash loop recovery failed: %w", recErr)
+					return fmt.Errorf("%w: recovery failed: %w", ErrCrashLoop, recErr)
 				}
 
 				s.emit(Event{
@@ -253,6 +272,9 @@ func (OSLauncher) Start(_ context.Context, cfg LaunchConfig) (Process, error) {
 	cmd := exec.Command("qs", args...)
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
+	// WaitDelay ensures Wait() returns promptly even if a descendant app launched
+	// from the desktop shell inherited stderr and outlives `qs`.
+	cmd.WaitDelay = defaultChildWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -289,6 +311,21 @@ func (p *osProcess) Kill() error {
 	return err
 }
 
+// teeTailWriter writes to tail first and ignores forward write errors so a broken
+// journal/stderr sink never halts crash diagnostic capture.
+type teeTailWriter struct {
+	tail    *tailBuffer
+	forward io.Writer
+}
+
+func (w *teeTailWriter) Write(p []byte) (int, error) {
+	_, _ = w.tail.Write(p)
+	if w.forward != nil {
+		_, _ = w.forward.Write(p)
+	}
+	return len(p), nil
+}
+
 type tailBuffer struct {
 	mu    sync.Mutex
 	limit int
@@ -320,5 +357,10 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return string(bytes.TrimSpace(t.buf.Bytes()))
+	b := t.buf.Bytes()
+	// Strip any leading UTF-8 continuation bytes left after ring truncation.
+	for len(b) > 0 && b[0]&0xC0 == 0x80 {
+		b = b[1:]
+	}
+	return string(bytes.TrimSpace(b))
 }

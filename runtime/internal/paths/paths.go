@@ -1,8 +1,11 @@
 package paths
 
 import (
+	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"syscall"
 )
 
 // Layout holds resolved XDG directories for a knit user environment.
@@ -14,7 +17,12 @@ type Layout struct {
 
 // Resolve computes the knit directory layout from standard XDG environment variables.
 func Resolve() Layout {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		if u, uErr := user.Current(); uErr == nil {
+			home = u.HomeDir
+		}
+	}
 
 	dataHome := os.Getenv("XDG_DATA_HOME")
 	if dataHome == "" && home != "" {
@@ -27,8 +35,10 @@ func Resolve() Layout {
 	}
 
 	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = os.TempDir()
+	if runtimeDir != "" {
+		runtimeDir = filepath.Join(runtimeDir, "knit")
+	} else {
+		runtimeDir = filepath.Join(os.TempDir(), fmt.Sprintf("knit-%d", os.Getuid()))
 	}
 
 	return Layout{
@@ -36,6 +46,30 @@ func Resolve() Layout {
 		StateDir:   filepath.Join(stateHome, "knit"),
 		RuntimeDir: runtimeDir,
 	}
+}
+
+// EnsurePrivateDir creates dir with 0700 permissions and verifies it is a real directory
+// owned by the current user with no group or world permissions.
+func EnsurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create private dir %s: %w", dir, err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat private dir %s: %w", dir, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("runtime path %s is not a real directory", dir)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("runtime directory %s is not owned by current user", dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("chmod private dir %s: %w", dir, err)
+		}
+	}
+	return nil
 }
 
 func (l Layout) DraftDir() string          { return filepath.Join(l.DataDir, "draft") }

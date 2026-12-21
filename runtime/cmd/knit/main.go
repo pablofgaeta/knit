@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
 	"github.com/pablofgaeta/knit/runtime/internal/daemon"
@@ -26,10 +28,23 @@ import (
 
 const version = "0.1.0-dev"
 
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e exitCodeError) Error() string { return e.err.Error() }
+func (e exitCodeError) Unwrap() error { return e.err }
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "knit: %v\n", err)
-		os.Exit(1)
+		code := 1
+		var exitErr exitCodeError
+		if errors.As(err, &exitErr) {
+			code = exitErr.code
+		}
+		os.Exit(code)
 	}
 }
 
@@ -167,20 +182,21 @@ func runDev(layout paths.Layout, args []string) error {
 	wasActive := exec.Command("systemctl", "--user", "is-active", "--quiet", "quickshell.service").Run() == nil
 	if wasActive {
 		_ = exec.Command("systemctl", "--user", "stop", "quickshell.service").Run()
+		defer func() {
+			_ = exec.Command("systemctl", "--user", "start", "quickshell.service").Run()
+		}()
 	}
 
+	if err := paths.EnsurePrivateDir(layout.RuntimeDir); err != nil {
+		return err
+	}
 	devFile := layout.DevPathFile()
 	if err := os.WriteFile(devFile, []byte(absDir), 0o600); err != nil {
 		return err
 	}
-
-	cleanup := func() {
+	defer func() {
 		_ = os.Remove(devFile)
-		if wasActive {
-			_ = exec.Command("systemctl", "--user", "start", "quickshell.service").Run()
-		}
-	}
-	defer cleanup()
+	}()
 
 	cmd := exec.Command("qs", "-p", absDir)
 	cmd.Stdout = os.Stdout
@@ -189,7 +205,7 @@ func runDev(layout paths.Layout, args []string) error {
 		return err
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
@@ -199,7 +215,15 @@ func runDev(layout paths.Layout, args []string) error {
 	select {
 	case <-sigCh:
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		<-doneCh
+		select {
+		case <-doneCh:
+		case <-sigCh:
+			_ = cmd.Process.Kill()
+			<-doneCh
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-doneCh
+		}
 		return nil
 	case err := <-doneCh:
 		return err
@@ -210,10 +234,8 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 	_ = os.MkdirAll(layout.StateDir, 0o755)
 
 	store := userstore.Store{Layout: layout, Runner: runner}
-	if st, err := store.Status(); err == nil && !st.Initialized {
-		if _, initErr := store.Init(ctx); initErr != nil {
-			fmt.Fprintf(os.Stderr, "knit: warning: failed to initialize user store: %v\n", initErr)
-		}
+	if _, initErr := store.Init(ctx); initErr != nil {
+		fmt.Fprintf(os.Stderr, "knit: warning: failed to initialize user store: %v\n", initErr)
 	}
 
 	shellDir := ""
@@ -237,14 +259,19 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 		AuthMethod: os.Getenv("KNIT_AGENT_AUTH_METHOD"),
 		Overlay:    store,
 		OnOverlayChanged: func(c context.Context) {
-			reloadLiveDesktop(c, layout, runner)
+			reloadLiveDesktop(c, layout, runner, shellDir)
 		},
 	})
 	daemonCtx, cancelDaemon := context.WithCancel(sigCtx)
 	defer cancelDaemon()
 	daemonDone := make(chan error, 1)
 	go func() {
-		daemonDone <- srv.Serve(daemonCtx)
+		if srvErr := srv.Serve(daemonCtx); srvErr != nil && daemonCtx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "knit: daemon socket error: %v\n", srvErr)
+			daemonDone <- srvErr
+			return
+		}
+		daemonDone <- nil
 	}()
 
 	sup := watchdog.Supervisor{
@@ -257,7 +284,7 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 			if err != nil {
 				return "", err
 			}
-			reloadHyprland(recCtx, layout, runner)
+			reloadHyprland(recCtx, runner)
 			return fmt.Sprintf("%s -> %s", res.Action, res.RestoredSnapshot), nil
 		},
 		OnEvent: func(ev watchdog.Event) {
@@ -278,22 +305,50 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 	err := sup.Run(sigCtx)
 	cancelDaemon()
 	<-daemonDone
+	if errors.Is(err, watchdog.ErrCrashLoop) {
+		// Exit code 2 signals systemd RestartPreventExitStatus so it does not spin forever.
+		return exitCodeError{code: 2, err: err}
+	}
 	return err
 }
 
 func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
 	var images []string
 	var promptParts []string
+	parsingFlags := true
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--image" {
-			if i+1 >= len(args) {
-				return errors.New("--image requires a file path")
+		arg := args[i]
+		if parsingFlags {
+			if arg == "--" {
+				parsingFlags = false
+				continue
 			}
-			i++
-			images = append(images, args[i])
-			continue
+			if arg == "--image" {
+				if i+1 >= len(args) {
+					return errors.New("--image requires a file path")
+				}
+				i++
+				absImg, err := filepath.Abs(args[i])
+				if err != nil {
+					return err
+				}
+				images = append(images, absImg)
+				continue
+			}
+			if strings.HasPrefix(arg, "--image=") {
+				raw := strings.TrimPrefix(arg, "--image=")
+				if raw == "" {
+					return errors.New("--image requires a file path")
+				}
+				absImg, err := filepath.Abs(raw)
+				if err != nil {
+					return err
+				}
+				images = append(images, absImg)
+				continue
+			}
 		}
-		promptParts = append(promptParts, args[i])
+		promptParts = append(promptParts, arg)
 	}
 	promptText := strings.TrimSpace(strings.Join(promptParts, " "))
 	if promptText == "" && len(images) == 0 {
@@ -315,6 +370,9 @@ func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
 func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []string) error {
 	go func() {
 		<-ctx.Done()
+		cancelBytes, _ := json.Marshal(daemon.Command{Type: "cancel"})
+		_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = conn.Write(append(cancelBytes, '\n'))
 		_ = conn.Close()
 	}()
 
@@ -361,6 +419,9 @@ func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []stri
 			}
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 	}
@@ -474,8 +535,8 @@ func promptTerminalPermission(stdin *bufio.Reader, tc *acp.PermissionToolCall, o
 	if choice == "" {
 		return "", true
 	}
-	var idx int
-	if _, err := fmt.Sscanf(choice, "%d", &idx); err == nil && idx >= 1 && idx <= len(options) {
+	idx, err := strconv.Atoi(choice)
+	if err == nil && idx >= 1 && idx <= len(options) {
 		return options[idx-1].OptionID, false
 	}
 	return "", true
@@ -505,7 +566,7 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner)
+		reloadLiveDesktop(ctx, layout, runner, "")
 		return printJSON(st)
 	case "keep":
 		msg := strings.Join(args[1:], " ")
@@ -513,7 +574,7 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner)
+		reloadLiveDesktop(ctx, layout, runner, "")
 		fmt.Println(id)
 		return nil
 	case "undo":
@@ -521,7 +582,7 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner)
+		reloadLiveDesktop(ctx, layout, runner, "")
 		fmt.Println(id)
 		return nil
 	default:
@@ -529,36 +590,28 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 	}
 }
 
-func reloadLiveDesktop(ctx context.Context, layout paths.Layout, runner execx.Runner) {
+func reloadLiveDesktop(ctx context.Context, layout paths.Layout, runner execx.Runner, shellDir string) {
+	cfgEnv := shellDir
+	if cfgEnv == "" {
+		cfgEnv = os.Getenv("QUICKSHELL_CONFIG")
+	}
 	insp := inspect.Inspector{
 		Runner:      runner,
 		DevPathFile: layout.DevPathFile(),
-		ConfigEnv:   os.Getenv("QUICKSHELL_CONFIG"),
+		ConfigEnv:   cfgEnv,
 	}
 	_, _ = insp.IPC(ctx, "reload")
-	reloadHyprland(ctx, layout, runner)
+	reloadHyprland(ctx, runner)
 }
 
-func reloadHyprland(ctx context.Context, layout paths.Layout, runner execx.Runner) {
+func reloadHyprland(ctx context.Context, runner execx.Runner) {
 	if os.Getenv("HYPRLAND_INSTANCE_SIGNATURE") == "" {
 		return
 	}
 	if _, err := runner.LookPath("hyprctl"); err != nil {
 		return
 	}
-	hasOverlay := false
-	for _, p := range []string{
-		filepath.Join(layout.ActiveLink(), "hypr.lua"),
-		filepath.Join(layout.DraftDir(), "hypr.lua"),
-	} {
-		if _, err := os.Stat(p); err == nil {
-			hasOverlay = true
-			break
-		}
-	}
-	if hasOverlay {
-		_, _ = runner.Run(ctx, "hyprctl", "reload")
-	}
+	_, _ = runner.Run(ctx, "hyprctl", "reload")
 }
 
 func summarizeRecoveryReason(stderrTail string) string {
@@ -566,8 +619,9 @@ func summarizeRecoveryReason(stderrTail string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line != "" {
-			if len(line) > 160 {
-				line = line[:160]
+			runes := []rune(line)
+			if len(runes) > 160 {
+				line = string(runes[:160])
 			}
 			return "auto-reverted after crash loop: " + line
 		}

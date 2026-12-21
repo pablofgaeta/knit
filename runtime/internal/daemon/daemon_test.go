@@ -418,18 +418,39 @@ func TestServeWatchdogEventBroadcastAndSlowClientDoesNotBlock(t *testing.T) {
 	slow, _ := dialUnix(t, sock)
 	defer slow.Close()
 
-	// Healthy client reads normally.
+	// Healthy client drains concurrently so its queue never overflows while slow never reads.
 	healthy, r := dialUnix(t, sock)
 	defer healthy.Close()
 	_ = readEvent(t, r) // initial state
 
-	// Flood more events than clientOutQueueSize; slow client must be dropped without blocking.
-	for i := 0; i < clientOutQueueSize+20; i++ {
+	const totalFlood = clientOutQueueSize + 20
+	gotCh := make(chan Event, 1)
+	go func() {
+		for {
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var ev Event
+			if json.Unmarshal(line, &ev) == nil && ev.Type == "watchdog" {
+				select {
+				case gotCh <- ev:
+				default:
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < totalFlood; i++ {
 		srv.NotifyWatchdog("recovered", "reverted-preview -> snap-1", "SyntaxError in widget.qml")
 	}
 
-	ev := readEvent(t, r)
-	if ev.Type != "watchdog" || ev.Kind != "recovered" || ev.Recovery != "reverted-preview -> snap-1" {
-		t.Fatalf("unexpected watchdog event: %+v", ev)
+	select {
+	case ev := <-gotCh:
+		if ev.Type != "watchdog" || ev.Kind != "recovered" || ev.Recovery != "reverted-preview -> snap-1" {
+			t.Fatalf("unexpected watchdog event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watchdog event on healthy client")
 	}
 }

@@ -69,13 +69,20 @@ Singleton {
         id: themeSync
     }
 
+    property bool _hasDaemonOverlay: false
+    property bool _daemonPreviewing: false
+    property string _daemonActiveSnapshot: ""
+    property string _daemonLastRecovery: ""
+    property string _lastSyncedScheme: ""
+    property string _lastSyncedWallpaper: ""
+
     readonly property int schemaVersion: state.schemaVersion
     // Universal OS polarity: "light" | "dark"
     readonly property string colorScheme: state.colorScheme
-    readonly property var userWidgets: overlayPrefs.userWidgets ?? []
-    readonly property bool previewing: overlayStatus.previewing
-    readonly property string activeSnapshot: overlayStatus.activeSnapshot
-    readonly property string lastRecovery: overlayStatus.lastRecovery
+    readonly property var userWidgets: Array.isArray(overlayPrefs.userWidgets) ? overlayPrefs.userWidgets : []
+    readonly property bool previewing: _hasDaemonOverlay ? _daemonPreviewing : overlayStatus.previewing
+    readonly property string activeSnapshot: _hasDaemonOverlay ? _daemonActiveSnapshot : overlayStatus.activeSnapshot
+    readonly property string lastRecovery: _hasDaemonOverlay ? _daemonLastRecovery : overlayStatus.lastRecovery
 
     readonly property string lightWallpaper: state.lightWallpaper || defaultLightWallpaper
     readonly property string darkWallpaper: state.darkWallpaper || defaultDarkWallpaper
@@ -89,6 +96,7 @@ Singleton {
     readonly property string fontSerif: "IBM Plex Serif"
     readonly property string fontMono: "JetBrainsMono Nerd Font"
 
+    readonly property int text2xs: 10
     readonly property int textXs: 11
     readonly property int textSm: 12
     readonly property int textMd: 13
@@ -143,6 +151,7 @@ Singleton {
     readonly property int barRadius: 10
     readonly property int barTotalHeight: barHeight + barMarginTop
 
+    readonly property int radiusXs: 4
     readonly property int radiusSm: 6
     readonly property int radiusMd: 10
     readonly property int radiusLg: 14
@@ -157,7 +166,25 @@ Singleton {
     readonly property int animMedium: 220
     readonly property int animSlow: 300
 
+    function syncOverlayState(isPreviewing: bool, snapshot: string, recovery: string): void {
+        _hasDaemonOverlay = true;
+        _daemonPreviewing = isPreviewing;
+        _daemonActiveSnapshot = snapshot;
+        _daemonLastRecovery = recovery;
+        overlayPrefsFile.reload();
+        overlayStatusFile.reload();
+    }
+
+    function reloadOverlay(): void {
+        overlayPrefsFile.reload();
+        overlayStatusFile.reload();
+    }
+
     function syncSystemTheme(): void {
+        if (root.colorScheme === _lastSyncedScheme && root.activeWallpaper === _lastSyncedWallpaper)
+            return;
+        _lastSyncedScheme = root.colorScheme;
+        _lastSyncedWallpaper = root.activeWallpaper;
         themeSync.running = false;
         const cmd = ["knit", "theme", root.colorScheme];
         if (root.activeWallpaper.length > 0)

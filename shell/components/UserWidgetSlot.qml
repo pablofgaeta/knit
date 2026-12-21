@@ -11,8 +11,9 @@ Item {
         ? "file://" + Theme.userActiveDir + "/widgets/" + widgetName + ".qml"
         : ""
 
-    implicitWidth: loader.status === Loader.Ready ? loader.implicitWidth : 0
-    implicitHeight: loader.status === Loader.Ready ? loader.implicitHeight : 0
+    implicitWidth: loader.status === Loader.Ready ? Math.min(loader.implicitWidth, 240) : 0
+    implicitHeight: loader.status === Loader.Ready ? Math.min(loader.implicitHeight, Theme.barHeight - 6) : 0
+    clip: true
     visible: loader.status === Loader.Ready
 
     Loader {

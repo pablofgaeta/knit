@@ -88,8 +88,9 @@ PanelWindow {
                             readonly property bool isFocused: modelData.focused
                             readonly property bool isOccupied: modelData.occupied
 
-                            width: isFocused ? 28 : 22
+                            width: Math.max(isFocused ? 28 : 22, wsLabel.implicitWidth + 12)
                             height: 24
+                            clip: true
 
                             Behavior on width {
                                 NumberAnimation {
@@ -111,6 +112,7 @@ PanelWindow {
                             }
 
                             Text {
+                                id: wsLabel
                                 anchors.centerIn: parent
                                 text: modelData.name
                                 font.family: Theme.fontMono
@@ -273,17 +275,21 @@ PanelWindow {
                 top: parent.top
                 bottom: parent.bottom
             }
-            width: rightZone.implicitWidth + Theme.spaceMd * 2
+            width: rightZone.width + Theme.spaceMd * 2
             surfaceRadius: Theme.barRadius
         }
 
         Row {
             id: rightZone
+            readonly property real maxAllowedWidth: Math.max(120, barFrame.width - (centerCluster.x + centerCluster.width) - Theme.spaceMd * 3)
+
             anchors {
                 right: parent.right
                 verticalCenter: parent.verticalCenter
                 rightMargin: Theme.spaceMd
             }
+            width: Math.min(implicitWidth, maxAllowedWidth)
+            clip: true
             spacing: Theme.spaceSm
 
             Repeater {
@@ -326,14 +332,20 @@ PanelWindow {
                         color: Theme.accent
                     }
 
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: Agent.statusText || "Working…"
+                    TextMetrics {
+                        id: busyMetrics
                         font.family: Theme.fontMono
                         font.pixelSize: Theme.textXs
+                        text: Agent.statusText || "Working…"
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: busyMetrics.text
+                        font: busyMetrics.font
                         color: Theme.accent
                         elide: Text.ElideRight
-                        width: Math.min(implicitWidth, 160)
+                        width: Math.min(busyMetrics.width, 160)
                     }
                 }
 

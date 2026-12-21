@@ -3,13 +3,14 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "../theme"
 
-// Persistent local Unix-socket client for knit's ACP daemon (`$XDG_RUNTIME_DIR/knit.sock`).
+// Persistent local Unix-socket client for knit's ACP daemon (`$XDG_RUNTIME_DIR/knit/knit.sock`).
 Singleton {
     id: root
 
     readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
-    readonly property string socketPath: runtimeDir + "/knit.sock"
+    readonly property string socketPath: runtimeDir + "/knit/knit.sock"
     readonly property bool connected: daemonSocket.connected
 
     property bool busy: false
@@ -18,12 +19,21 @@ Singleton {
     property string agentVersion: ""
     property string statusText: ""
     property string lastError: ""
-    property var messages: []
+    property string draftText: ""
     property var pendingPermission: null
     property var attachments: []
+    readonly property alias messages: messagesModel
 
+    property bool _localPromptPending: false
     property var _clipFallback: null
     property bool _clipMatchedImage: false
+    property int _clipToken: 0
+    property var _clipFiles: []
+    property string _overlayErr: ""
+
+    ListModel {
+        id: messagesModel
+    }
 
     Socket {
         id: daemonSocket
@@ -33,7 +43,11 @@ Singleton {
         onConnectedChanged: {
             if (connected) {
                 root.lastError = "";
-                root.sendCommand({ type: "status" });
+            } else {
+                root.busy = false;
+                root.pendingPermission = null;
+                root.statusText = "";
+                root._localPromptPending = false;
             }
         }
 
@@ -46,11 +60,31 @@ Singleton {
         interval: 2500
         repeat: true
         running: !daemonSocket.connected
-        onTriggered: daemonSocket.connected = true
+        onTriggered: {
+            daemonSocket.connected = false;
+            daemonSocket.connected = true;
+        }
     }
 
     Process {
         id: overlayProc
+        stderr: SplitParser {
+            onRead: line => {
+                const msg = line.trim();
+                if (msg.length > 0)
+                    root._overlayErr = msg;
+            }
+        }
+        onExited: exitCode => {
+            if (exitCode !== 0)
+                root.lastError = root._overlayErr || ("overlay command failed (exit " + exitCode + ")");
+            root._overlayErr = "";
+            Theme.reloadOverlay();
+        }
+    }
+
+    Process {
+        id: clipCleanupProc
     }
 
     Process {
@@ -58,7 +92,16 @@ Singleton {
         command: [
             "sh",
             "-c",
-            "if wl-paste --list-types 2>/dev/null | grep -q '^image/png'; then f=\"${XDG_RUNTIME_DIR:-/tmp}/knit-clip-$(date +%s%N).png\" && wl-paste --type image/png > \"$f\" && printf '%s\\n' \"$f\"; fi"
+            "types=$(wl-paste --list-types 2>/dev/null) || exit 0; " +
+            "mime=''; ext=''; " +
+            "for pair in 'image/png:png' 'image/jpeg:jpg' 'image/webp:webp' 'image/gif:gif'; do " +
+            "  m=${pair%:*}; e=${pair#*:}; " +
+            "  if printf '%s\\n' \"$types\" | grep -qx \"$m\"; then mime=$m; ext=$e; break; fi; " +
+            "done; " +
+            "[ -n \"$mime\" ] || exit 0; " +
+            "dir=\"${XDG_RUNTIME_DIR:-/tmp}/knit\"; mkdir -p -m 700 \"$dir\"; " +
+            "f=\"$dir/clip-$(date +%s%N).$ext\"; " +
+            "if wl-paste --type \"$mime\" > \"$f\" 2>/dev/null && [ -s \"$f\" ]; then printf '%s\\n' \"$f\"; else rm -f \"$f\"; fi"
         ]
 
         stdout: SplitParser {
@@ -66,19 +109,18 @@ Singleton {
                 const path = line.trim();
                 if (path.length > 0) {
                     root._clipMatchedImage = true;
+                    root._clipFiles = root._clipFiles.concat([path]);
                     root.addAttachment(path);
                 }
             }
         }
 
         onExited: {
-            if (!root._clipMatchedImage && typeof root._clipFallback === "function") {
-                const fn = root._clipFallback;
-                root._clipFallback = null;
-                fn();
-                return;
-            }
+            const matched = root._clipMatchedImage;
+            const fn = root._clipFallback;
             root._clipFallback = null;
+            if (!matched && typeof fn === "function")
+                fn();
         }
     }
 
@@ -104,21 +146,20 @@ Singleton {
         root.lastError = "";
         root.busy = true;
         root.statusText = "Thinking…";
-        root.messages = root.messages.concat([
-            {
-                role: "user",
-                text: trimmed,
-                images: imgs,
-                tools: []
-            },
-            {
-                role: "assistant",
-                text: "",
-                images: [],
-                tools: []
-            }
-        ]);
-        root.attachments = [];
+        root._localPromptPending = true;
+
+        messagesModel.append({
+            role: "user",
+            text: trimmed,
+            imagesJson: JSON.stringify(imgs),
+            toolsJson: "[]"
+        });
+        messagesModel.append({
+            role: "assistant",
+            text: "",
+            imagesJson: "[]",
+            toolsJson: "[]"
+        });
 
         root.sendCommand({
             type: "prompt",
@@ -146,10 +187,13 @@ Singleton {
     function resetSession(): void {
         if (daemonSocket.connected)
             root.sendCommand({ type: "reset" });
-        root.messages = [];
+        messagesModel.clear();
         root.lastError = "";
         root.statusText = "";
         root.pendingPermission = null;
+        root._localPromptPending = false;
+        root._cleanupClipFiles(root._clipFiles);
+        root._clipFiles = [];
     }
 
     function overlayAction(action: string, message: string): void {
@@ -162,6 +206,7 @@ Singleton {
             return;
         }
 
+        root._overlayErr = "";
         overlayProc.running = false;
         const cmd = ["knit", "user", action];
         if (action === "keep" && message && message.length > 0)
@@ -184,6 +229,15 @@ Singleton {
         return p;
     }
 
+    function fileUrl(path: string): string {
+        if (!path)
+            return "";
+        const parts = String(path).split("/");
+        for (let i = 0; i < parts.length; i++)
+            parts[i] = encodeURIComponent(parts[i]);
+        return "file://" + parts.join("/");
+    }
+
     function isImagePath(path: string): bool {
         return /\.(png|jpe?g|webp|gif)$/i.test(path || "");
     }
@@ -202,33 +256,49 @@ Singleton {
     function removeAttachment(index: int): void {
         if (index < 0 || index >= root.attachments.length)
             return;
+        const removed = root.attachments[index];
         const next = root.attachments.slice();
         next.splice(index, 1);
         root.attachments = next;
+        if (root._clipFiles.indexOf(removed) !== -1) {
+            root._cleanupClipFiles([removed]);
+            root._clipFiles = root._clipFiles.filter(f => f !== removed);
+        }
     }
 
     function clearAttachments(): void {
         root.attachments = [];
     }
 
+    function _cleanupClipFiles(paths): void {
+        if (!paths || paths.length === 0)
+            return;
+        clipCleanupProc.running = false;
+        clipCleanupProc.command = ["rm", "-f"].concat(paths);
+        clipCleanupProc.running = true;
+    }
+
     function pasteClipboardImage(fallbackFn): void {
+        if (clipPasteProc.running)
+            return;
+        root._clipToken += 1;
         root._clipFallback = fallbackFn;
         root._clipMatchedImage = false;
-        clipPasteProc.running = false;
         clipPasteProc.running = true;
     }
 
-    function _ensureAssistantMessage(): var {
-        const next = root.messages.slice();
-        if (next.length === 0 || next[next.length - 1].role !== "assistant") {
-            next.push({
+    function _ensureAssistantIndex(): int {
+        const count = messagesModel.count;
+        if (count === 0 || messagesModel.get(count - 1).role !== "assistant") {
+            messagesModel.append({
                 role: "assistant",
                 text: "",
-                images: [],
-                tools: []
+                imagesJson: "[]",
+                toolsJson: "[]"
             });
+            return messagesModel.count - 1;
         }
-        return next;
+        return count - 1;
     }
 
     function handleEvent(line: string): void {
@@ -246,14 +316,49 @@ Singleton {
             return;
 
         switch (ev.type) {
-        case "state":
-            root.sessionId = ev.sessionId || "";
+        case "state": {
+            const prevSession = root.sessionId;
+            const nextSession = ev.sessionId || "";
+            if (prevSession.length > 0 && nextSession !== prevSession)
+                messagesModel.clear();
+            root.sessionId = nextSession;
             root.busy = Boolean(ev.busy);
             root.agentName = ev.agentName || "";
             root.agentVersion = ev.agentVersion || "";
+            const hadPerm = root.pendingPermission !== null;
             root.pendingPermission = ev.pendingPermission || null;
             if (!root.busy)
                 root.statusText = "";
+            else if (hadPerm && root.pendingPermission === null && root.statusText === "Approval needed")
+                root.statusText = "Working…";
+            Theme.syncOverlayState(
+                Boolean(ev.previewing),
+                ev.activeSnapshot || "",
+                ev.lastRecovery || ""
+            );
+            break;
+        }
+
+        case "prompt_started":
+            root.busy = true;
+            if (root._localPromptPending) {
+                root._localPromptPending = false;
+                root.attachments = [];
+            } else {
+                messagesModel.append({
+                    role: "user",
+                    text: ev.promptText || "(external prompt)",
+                    imagesJson: "[]",
+                    toolsJson: "[]"
+                });
+                messagesModel.append({
+                    role: "assistant",
+                    text: "",
+                    imagesJson: "[]",
+                    toolsJson: "[]"
+                });
+                root.statusText = "Thinking…";
+            }
             break;
 
         case "update": {
@@ -263,19 +368,21 @@ Singleton {
             if (u.kind === "agent_message_chunk") {
                 const chunk = u.content && u.content.text ? u.content.text : "";
                 if (chunk.length > 0) {
-                    const next = _ensureAssistantMessage();
-                    const last = Object.assign({}, next[next.length - 1]);
-                    last.text = (last.text || "") + chunk;
-                    next[next.length - 1] = last;
-                    root.messages = next;
+                    const idx = _ensureAssistantIndex();
+                    const cur = messagesModel.get(idx).text || "";
+                    messagesModel.setProperty(idx, "text", cur + chunk);
                 }
                 root.statusText = "Responding…";
             } else if (u.kind === "agent_thought_chunk") {
                 root.statusText = "Thinking…";
             } else if (u.kind === "tool_call" || u.kind === "tool_call_update") {
-                const next = _ensureAssistantMessage();
-                const last = Object.assign({}, next[next.length - 1]);
-                const tools = (last.tools || []).slice();
+                const idx = _ensureAssistantIndex();
+                let tools = [];
+                try {
+                    tools = JSON.parse(messagesModel.get(idx).toolsJson || "[]");
+                } catch (e) {
+                    tools = [];
+                }
                 const id = u.toolCallId || ("tool-" + tools.length);
                 let found = false;
                 for (let i = 0; i < tools.length; i++) {
@@ -296,9 +403,7 @@ Singleton {
                         status: u.status || "in_progress"
                     });
                 }
-                last.tools = tools;
-                next[next.length - 1] = last;
-                root.messages = next;
+                messagesModel.setProperty(idx, "toolsJson", JSON.stringify(tools));
                 root.statusText = u.title || "Working…";
             }
             break;
@@ -318,23 +423,34 @@ Singleton {
             root.busy = false;
             root.statusText = "";
             root.pendingPermission = null;
+            root._localPromptPending = false;
             if (ev.error && ev.error.length > 0)
                 root.lastError = ev.error;
             break;
 
-        case "watchdog":
-            root.messages = root.messages.concat([
-                {
-                    role: "system",
-                    text: "Shell recovered (" + (ev.recovery || ev.kind || "crash loop") + "). Your draft was preserved for inspection.",
-                    images: [],
-                    tools: []
-                }
-            ]);
+        case "watchdog": {
+            let notice = "";
+            if (ev.kind === "recovered")
+                notice = "Shell recovered (" + (ev.recovery || "reverted") + "). Your draft was preserved for inspection.";
+            else if (ev.kind === "recovery_error")
+                notice = "Shell crash recovery failed: " + (ev.recovery || "unknown error");
+            else
+                break;
+            messagesModel.append({
+                role: "system",
+                text: notice,
+                imagesJson: "[]",
+                toolsJson: "[]"
+            });
             break;
+        }
 
         case "error":
             root.lastError = ev.error || "Unknown error";
+            root.busy = false;
+            root.statusText = "";
+            root._localPromptPending = false;
+            root.sendCommand({ type: "status" });
             break;
         }
     }

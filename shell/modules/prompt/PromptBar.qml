@@ -13,9 +13,11 @@ PanelWindow {
     required property var modelData
     screen: modelData
 
-    readonly property bool isTargetScreen: Compositor.focusedMonitor.length === 0
-        || modelData.name === Compositor.focusedMonitor
+    readonly property bool isTargetScreen: Compositor.focusedMonitor.length > 0
+        ? modelData.name === Compositor.focusedMonitor
+        : (Quickshell.screens.length > 0 && modelData === Quickshell.screens[0])
     readonly property bool active: ShellState.promptOpen && isTargetScreen
+    property bool pickingFiles: false
 
     anchors {
         top: true
@@ -24,19 +26,21 @@ PanelWindow {
         bottom: true
     }
 
-    visible: active || card.opacity > 0.01
+    visible: !pickingFiles && (active || card.opacity > 0.01)
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
 
     WlrLayershell.namespace: "shell-prompt"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: active
+    WlrLayershell.keyboardFocus: (active && !pickingFiles)
         ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
     onActiveChanged: {
-        if (active)
+        if (active && !pickingFiles) {
+            promptInput.text = Agent.draftText;
             promptInput.forceActiveFocus();
+        }
     }
 
     function submitPrompt(): void {
@@ -46,6 +50,7 @@ PanelWindow {
         if (text.length === 0 && Agent.attachments.length === 0)
             return;
         Agent.sendPrompt(text);
+        Agent.draftText = "";
         promptInput.text = "";
     }
 
@@ -56,18 +61,31 @@ PanelWindow {
         return parts[parts.length - 1] || path;
     }
 
+    function parseJsonArray(raw: string): var {
+        if (!raw)
+            return [];
+        try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
     FileDialog {
         id: imagePicker
         title: "Attach image"
         fileMode: FileDialog.OpenFiles
         nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif)"]
         onAccepted: {
+            root.pickingFiles = false;
             for (let i = 0; i < selectedFiles.length; i++)
                 Agent.addAttachment(String(selectedFiles[i]));
             if (root.active)
                 promptInput.forceActiveFocus();
         }
         onRejected: {
+            root.pickingFiles = false;
             if (root.active)
                 promptInput.forceActiveFocus();
         }
@@ -75,29 +93,33 @@ PanelWindow {
 
     FocusScope {
         anchors.fill: parent
-        focus: root.active
+        focus: root.active && !root.pickingFiles
 
         Keys.onEscapePressed: ShellState.setPromptOpen(false)
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.active && !root.pickingFiles
             onClicked: ShellState.setPromptOpen(false)
         }
 
         Surface {
             id: card
 
+            readonly property int topOffset: Math.round(parent.height * 0.14)
+            readonly property int maxCardHeight: Math.max(160, parent.height - topOffset - Theme.spaceLg)
+
             elevated: true
             surfaceRadius: Theme.radiusLg
             border.color: dropArea.containsDrag ? Theme.accent : Theme.hairline
 
             width: Math.min(640, parent.width - Theme.spaceLg * 2)
-            height: contentCol.implicitHeight + Theme.spaceMd * 2
+            height: Math.min(maxCardHeight, contentCol.implicitHeight + Theme.spaceMd * 2)
 
             anchors {
                 horizontalCenter: parent.horizontalCenter
                 top: parent.top
-                topMargin: Math.round(parent.height * 0.14) + (root.active ? 0 : -10)
+                topMargin: topOffset + (root.active ? 0 : -10)
             }
 
             opacity: root.active ? 1.0 : 0.0
@@ -123,6 +145,21 @@ PanelWindow {
             DropArea {
                 id: dropArea
                 anchors.fill: parent
+
+                onEntered: drag => {
+                    if (!drag.hasUrls) {
+                        drag.accepted = false;
+                        return;
+                    }
+                    let hasImage = false;
+                    for (let i = 0; i < drag.urls.length; i++) {
+                        if (Agent.isImagePath(Agent.normalizePath(String(drag.urls[i])))) {
+                            hasImage = true;
+                            break;
+                        }
+                    }
+                    drag.accepted = hasImage;
+                }
 
                 onDropped: drop => {
                     if (!drop.hasUrls)
@@ -194,7 +231,9 @@ PanelWindow {
                             selectionColor: Theme.accentSoft
                             selectedTextColor: Theme.inkPrimary
                             clip: true
-                            enabled: !Agent.busy
+                            readOnly: Agent.busy
+
+                            onTextEdited: Agent.draftText = text
 
                             Keys.onReturnPressed: root.submitPrompt()
                             Keys.onEnterPressed: root.submitPrompt()
@@ -202,7 +241,14 @@ PanelWindow {
                             Keys.onPressed: event => {
                                 if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
                                     event.accepted = true;
-                                    Agent.pasteClipboardImage(() => promptInput.paste());
+                                    if (!Agent.busy) {
+                                        Agent.pasteClipboardImage(() => {
+                                            if (root.active && !Agent.busy) {
+                                                promptInput.paste();
+                                                Agent.draftText = promptInput.text;
+                                            }
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -230,7 +276,10 @@ PanelWindow {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: imagePicker.open()
+                            onClicked: {
+                                root.pickingFiles = true;
+                                imagePicker.open();
+                            }
                         }
                     }
 
@@ -311,39 +360,36 @@ PanelWindow {
                             border.width: 1
                             border.color: Theme.dividerColor
 
-                            Row {
+                            RowLayout {
                                 id: chipRow
                                 anchors.centerIn: parent
-                                spacing: 6
+                                spacing: Theme.spaceXs
 
                                 Rectangle {
-                                    width: 24
-                                    height: 24
-                                    radius: 4
+                                    Layout.preferredWidth: 24
+                                    Layout.preferredHeight: 24
+                                    radius: Theme.radiusXs
                                     clip: true
                                     color: Theme.surfaceActive
-                                    anchors.verticalCenter: parent.verticalCenter
 
                                     Image {
                                         anchors.fill: parent
-                                        source: "file://" + String(modelData)
+                                        source: Agent.fileUrl(String(modelData))
                                         fillMode: Image.PreserveAspectCrop
                                         asynchronous: true
                                     }
                                 }
 
                                 Text {
-                                    anchors.verticalCenter: parent.verticalCenter
+                                    Layout.maximumWidth: 140
                                     text: root.fileBasename(String(modelData))
                                     font.family: Theme.fontMono
                                     font.pixelSize: Theme.textXs
                                     color: Theme.inkSecondary
                                     elide: Text.ElideMiddle
-                                    width: Math.min(implicitWidth, 140)
                                 }
 
                                 Text {
-                                    anchors.verticalCenter: parent.verticalCenter
                                     text: "×"
                                     font.family: Theme.fontSans
                                     font.pixelSize: Theme.textMd
@@ -386,7 +432,7 @@ PanelWindow {
                         Text {
                             text: "APPROVAL NEEDED"
                             font.family: Theme.fontMono
-                            font.pixelSize: 10
+                            font.pixelSize: Theme.text2xs
                             font.letterSpacing: 1.4
                             color: Theme.accent
                         }
@@ -411,7 +457,7 @@ PanelWindow {
                                     required property var modelData
                                     readonly property bool isAllow: String(modelData.kind || modelData.optionId || "").toLowerCase().indexOf("allow") !== -1
 
-                                    implicitWidth: optLabel.implicitWidth + 18
+                                    implicitWidth: Math.min(optLabel.implicitWidth + 18, permCol.width)
                                     implicitHeight: 28
                                     radius: Theme.radiusSm
                                     color: isAllow
@@ -423,6 +469,9 @@ PanelWindow {
                                     Text {
                                         id: optLabel
                                         anchors.centerIn: parent
+                                        width: Math.min(implicitWidth, parent.width - 12)
+                                        horizontalAlignment: Text.AlignHCenter
+                                        elide: Text.ElideRight
                                         text: modelData.name || modelData.optionId
                                         font.family: Theme.fontSans
                                         font.pixelSize: Theme.textXs
@@ -435,11 +484,15 @@ PanelWindow {
                                         anchors.fill: parent
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: Agent.respondPermission(
-                                            Agent.pendingPermission.requestId,
-                                            modelData.optionId,
-                                            false
-                                        )
+                                        onClicked: {
+                                            if (!Agent.pendingPermission)
+                                                return;
+                                            Agent.respondPermission(
+                                                Agent.pendingPermission.requestId,
+                                                modelData.optionId,
+                                                false
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -466,41 +519,62 @@ PanelWindow {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: Agent.respondPermission(
-                                        Agent.pendingPermission.requestId,
-                                        "",
-                                        true
-                                    )
+                                    onClicked: {
+                                        if (!Agent.pendingPermission)
+                                            return;
+                                        Agent.respondPermission(
+                                            Agent.pendingPermission.requestId,
+                                            "",
+                                            true
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // 4. Progressive-disclosure conversation history
+                // 4. Progressive-disclosure conversation history (backed by ListModel)
                 Divider {
                     Layout.fillWidth: true
-                    visible: Agent.messages.length > 0
+                    visible: Agent.messages.count > 0
                 }
 
                 ListView {
                     id: messageList
+                    property bool pinnedToBottom: true
+
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(360, contentHeight)
-                    visible: Agent.messages.length > 0
+                    Layout.preferredHeight: Math.min(Math.max(120, card.maxCardHeight - 190), contentHeight)
+                    visible: Agent.messages.count > 0
                     clip: true
                     spacing: Theme.spaceSm
                     model: Agent.messages
 
+                    onMovementEnded: pinnedToBottom = atYEnd
+                    onCountChanged: {
+                        pinnedToBottom = true;
+                        Qt.callLater(() => {
+                            if (contentHeight > height)
+                                contentY = contentHeight - height;
+                        });
+                    }
                     onContentHeightChanged: {
-                        if (contentHeight > height)
+                        if (pinnedToBottom && contentHeight > height)
                             contentY = contentHeight - height;
                     }
 
                     delegate: Item {
-                        required property var modelData
+                        id: msgItem
+                        required property string role
+                        required property string text
+                        required property string imagesJson
+                        required property string toolsJson
 
-                        width: ListView.view.width
+                        readonly property var toolsList: root.parseJsonArray(toolsJson)
+                        readonly property var imagesList: root.parseJsonArray(imagesJson)
+
+                        width: ListView.view ? ListView.view.width : 0
                         implicitHeight: msgCard.implicitHeight
 
                         Rectangle {
@@ -509,13 +583,13 @@ PanelWindow {
                             implicitHeight: msgCol.implicitHeight + Theme.spaceSm * 2
                             radius: Theme.radiusSm
                             color: {
-                                if (modelData.role === "user")
+                                if (role === "user")
                                     return Theme.surfaceHover;
-                                if (modelData.role === "system")
+                                if (role === "system")
                                     return Theme.accentSoft;
                                 return "transparent";
                             }
-                            border.width: modelData.role === "system" ? 1 : 0
+                            border.width: role === "system" ? 1 : 0
                             border.color: Theme.warning
 
                             ColumnLayout {
@@ -531,52 +605,53 @@ PanelWindow {
                                 Flow {
                                     Layout.fillWidth: true
                                     spacing: Theme.spaceXs
-                                    visible: (modelData.tools?.length ?? 0) > 0
+                                    visible: toolsList.length > 0
 
                                     Repeater {
-                                        model: modelData.tools ?? []
+                                        model: toolsList
 
                                         delegate: Rectangle {
                                             required property var modelData
 
-                                            implicitWidth: toolRow.implicitWidth + 12
+                                            implicitWidth: Math.min(toolRow.implicitWidth + 12, msgCol.width)
                                             implicitHeight: 20
-                                            radius: 4
+                                            radius: Theme.radiusXs
                                             color: Theme.surfaceHover
                                             border.width: 1
                                             border.color: Theme.dividerColor
 
-                                            Row {
+                                            RowLayout {
                                                 id: toolRow
                                                 anchors.centerIn: parent
-                                                spacing: 5
+                                                spacing: Theme.spaceXs
 
                                                 Rectangle {
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    width: 5
-                                                    height: 5
+                                                    Layout.preferredWidth: 5
+                                                    Layout.preferredHeight: 5
                                                     radius: 2.5
                                                     color: modelData.status === "completed" ? Theme.inkMuted : Theme.accent
                                                 }
 
                                                 Text {
-                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    Layout.maximumWidth: Math.max(80, msgCol.width - 28)
                                                     text: modelData.title || "Tool"
                                                     font.family: Theme.fontMono
-                                                    font.pixelSize: 10
+                                                    font.pixelSize: Theme.text2xs
                                                     color: Theme.inkSecondary
+                                                    elide: Text.ElideRight
                                                 }
                                             }
                                         }
                                     }
                                 }
 
-                                Row {
+                                Flow {
+                                    Layout.fillWidth: true
                                     spacing: Theme.spaceXs
-                                    visible: (modelData.images?.length ?? 0) > 0
+                                    visible: imagesList.length > 0
 
                                     Repeater {
-                                        model: modelData.images ?? []
+                                        model: imagesList
 
                                         delegate: Rectangle {
                                             required property var modelData
@@ -589,7 +664,7 @@ PanelWindow {
 
                                             Image {
                                                 anchors.fill: parent
-                                                source: "file://" + String(modelData)
+                                                source: Agent.fileUrl(String(modelData))
                                                 fillMode: Image.PreserveAspectCrop
                                                 asynchronous: true
                                             }
@@ -599,13 +674,15 @@ PanelWindow {
 
                                 Text {
                                     Layout.fillWidth: true
-                                    visible: (modelData.text || "").length > 0
-                                    text: modelData.text || ""
-                                    textFormat: modelData.role === "assistant" ? Text.MarkdownText : Text.PlainText
+                                    visible: msgItem.text.length > 0
+                                    text: msgItem.text
+                                    textFormat: msgItem.role === "assistant" ? Text.MarkdownText : Text.PlainText
                                     wrapMode: Text.Wrap
                                     font.family: Theme.fontSans
                                     font.pixelSize: Theme.textSm
-                                    color: modelData.role === "system" ? Theme.warning : Theme.inkPrimary
+                                    color: msgItem.role === "system" ? Theme.warning : Theme.inkPrimary
+                                    linkColor: Theme.accent
+                                    onLinkActivated: url => Qt.openUrlExternally(url)
                                 }
                             }
                         }
@@ -632,9 +709,12 @@ PanelWindow {
                 RowLayout {
                     id: footerRow
                     Layout.fillWidth: true
-                    visible: Agent.messages.length > 0 || Agent.busy || Theme.previewing || !Agent.connected
+                    spacing: Theme.spaceSm
+                    visible: Agent.messages.count > 0 || Agent.busy || Theme.previewing || !Agent.connected
 
                     Text {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
                         text: {
                             if (Agent.busy)
                                 return Agent.statusText || "Working…";
@@ -643,14 +723,12 @@ PanelWindow {
                             return Agent.agentName || "knit";
                         }
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.text2xs
                         color: Agent.connected ? Theme.inkMuted : Theme.warning
                     }
 
-                    Item { Layout.fillWidth: true }
-
                     Text {
-                        visible: Theme.previewing
+                        visible: !Agent.busy && Theme.previewing
                         text: "Keep"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs
@@ -667,14 +745,14 @@ PanelWindow {
                     }
 
                     Text {
-                        visible: Theme.previewing
+                        visible: !Agent.busy && Theme.previewing
                         text: "·"
                         font.pixelSize: Theme.textXs
                         color: Theme.inkMuted
                     }
 
                     Text {
-                        visible: Theme.previewing
+                        visible: !Agent.busy && Theme.previewing
                         text: "Undo"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs
@@ -690,7 +768,7 @@ PanelWindow {
                     }
 
                     Text {
-                        visible: !Theme.previewing && Agent.messages.length > 0 && !Agent.busy
+                        visible: !Theme.previewing && Agent.messages.count > 0 && !Agent.busy
                         text: "Preview"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs
@@ -706,14 +784,14 @@ PanelWindow {
                     }
 
                     Text {
-                        visible: Agent.messages.length > 0 && !Agent.busy
+                        visible: Agent.messages.count > 0 && !Agent.busy
                         text: "·"
                         font.pixelSize: Theme.textXs
                         color: Theme.inkMuted
                     }
 
                     Text {
-                        visible: Agent.messages.length > 0 && !Agent.busy
+                        visible: Agent.messages.count > 0 && !Agent.busy
                         text: "New"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs

@@ -30,19 +30,27 @@ Singleton {
     readonly property var workspaces: {
         const raw = Hyprland.workspaces?.values ?? [];
         const occupiedMap = {};
-        let maxId = minWorkspaces;
+        const extraIds = [];
 
         for (let i = 0; i < raw.length; i++) {
             const ws = raw[i];
             if (!ws || ws.id <= 0)
                 continue;
             occupiedMap[ws.id] = ws;
-            if (ws.id > maxId)
-                maxId = ws.id;
+            if (ws.id > minWorkspaces)
+                extraIds.push(ws.id);
         }
+        extraIds.sort((a, b) => a - b);
+
+        const ids = [];
+        for (let id = 1; id <= minWorkspaces; id++)
+            ids.push(id);
+        for (let i = 0; i < extraIds.length; i++)
+            ids.push(extraIds[i]);
 
         const result = [];
-        for (let id = 1; id <= maxId; id++) {
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
             const existing = occupiedMap[id];
             result.push({
                 id: id,

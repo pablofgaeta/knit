@@ -136,7 +136,7 @@ PY
 # =============================================================================
 log "=== Suite 1: Overlay preview / undo / keep (CLI + knit.sock) ==="
 S1="$TMP_ROOT/suite1"
-mkdir -p "$S1/data" "$S1/state" "$S1/run" "$S1/bin"
+mkdir -p "$S1/config" "$S1/data" "$S1/state" "$S1/run" "$S1/bin"
 chmod 700 "$S1/run"
 
 cat >"$S1/bin/qs" <<'EOF'
@@ -151,6 +151,7 @@ chmod +x "$S1/bin/qs"
 
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S1/bin:$PATH" \
+  XDG_CONFIG_HOME="$S1/config" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
   XDG_RUNTIME_DIR="$S1/run" \
@@ -176,6 +177,7 @@ EOF
 
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S1/bin:$PATH" \
+  XDG_CONFIG_HOME="$S1/config" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
   XDG_RUNTIME_DIR="$S1/run" \
@@ -201,6 +203,7 @@ Text { text: "smoke-kept" }
 EOF
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S1/bin:$PATH" \
+  XDG_CONFIG_HOME="$S1/config" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
   XDG_RUNTIME_DIR="$S1/run" \
@@ -221,7 +224,7 @@ log "Suite 1 PASSED"
 # =============================================================================
 log "=== Suite 2: Crash-loop watchdog auto-recovery ==="
 S2="$TMP_ROOT/suite2"
-mkdir -p "$S2/data" "$S2/state" "$S2/run" "$S2/bin"
+mkdir -p "$S2/config" "$S2/data" "$S2/state" "$S2/run" "$S2/bin"
 chmod 700 "$S2/run"
 
 # Fake `qs` crashes whenever active/CRASH_TRIGGER exists; once watchdog reverts
@@ -244,6 +247,7 @@ chmod +x "$S2/bin/qs"
 # Seed initial snapshot and good baseline, then create a crashing draft preview.
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S2/bin:$PATH" \
+  XDG_CONFIG_HOME="$S2/config" \
   XDG_DATA_HOME="$S2/data" \
   XDG_STATE_HOME="$S2/state" \
   XDG_RUNTIME_DIR="$S2/run" \
@@ -252,6 +256,7 @@ env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
 printf 'good\n' >"$S2/data/knit/draft/good.txt"
 GOOD_SNAP="$(env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S2/bin:$PATH" \
+  XDG_CONFIG_HOME="$S2/config" \
   XDG_DATA_HOME="$S2/data" \
   XDG_STATE_HOME="$S2/state" \
   XDG_RUNTIME_DIR="$S2/run" \
@@ -260,6 +265,7 @@ GOOD_SNAP="$(env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
 touch "$S2/data/knit/draft/CRASH_TRIGGER"
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S2/bin:$PATH" \
+  XDG_CONFIG_HOME="$S2/config" \
   XDG_DATA_HOME="$S2/data" \
   XDG_STATE_HOME="$S2/state" \
   XDG_RUNTIME_DIR="$S2/run" \
@@ -267,6 +273,7 @@ env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
 
 env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S2/bin:$PATH" \
+  XDG_CONFIG_HOME="$S2/config" \
   XDG_DATA_HOME="$S2/data" \
   XDG_STATE_HOME="$S2/state" \
   XDG_RUNTIME_DIR="$S2/run" \
@@ -360,7 +367,7 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
 
   S3="$TMP_ROOT/s3"
   S3_RUN="$S3/r"
-  mkdir -p "$S3/data" "$S3/state" "$S3_RUN"
+  mkdir -p "$S3/config" "$S3/data" "$S3/state" "$S3_RUN"
   chmod 700 "$S3_RUN"
 
   # Bridge the host Wayland display socket (and Hyprland/PipeWire sockets if present)
@@ -376,6 +383,7 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
   fi
 
   env -u QUICKSHELL_CONFIG \
+    XDG_CONFIG_HOME="$S3/config" \
     XDG_DATA_HOME="$S3/data" \
     XDG_STATE_HOME="$S3/state" \
     XDG_RUNTIME_DIR="$S3_RUN" \
@@ -391,7 +399,7 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
     local out=""
     local i
     for i in $(seq 1 80); do
-      if out="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" inspect ipc state 2>/dev/null)" && [[ -n "$out" ]]; then
+      if out="$(env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" inspect ipc state 2>/dev/null)" && [[ -n "$out" ]]; then
         if python3 - "$out" "$expr" <<'PY' 2>/dev/null; then
 import json, sys
 data = json.loads(sys.argv[1])
@@ -424,10 +432,10 @@ EOF
 {"schemaVersion": 1, "userWidgets": ["SmokeBadge", "BrokenWidget"]}
 EOF
 
-  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user preview >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user preview >/dev/null
   wait_for_ipc_state "d.get('previewing') is True and d.get('userWidgets') == ['SmokeBadge', 'BrokenWidget'] and d.get('agentConnected') is True" "live preview with broken widget"
 
-  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user undo >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user undo >/dev/null
   wait_for_ipc_state "not d.get('previewing') and d.get('userWidgets') == [] and d.get('agentConnected') is True" "live undo restored state"
 
   kill -TERM "$SUP_PID"

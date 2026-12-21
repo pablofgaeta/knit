@@ -2,6 +2,8 @@ package theme
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,5 +58,31 @@ func TestApplyRejectsInvalidScheme(t *testing.T) {
 	applier := Applier{Runner: &recordedRunner{}}
 	if err := applier.Apply(context.Background(), Scheme("sepia"), ""); err == nil {
 		t.Fatal("expected error for invalid scheme")
+	}
+}
+
+func TestLoadDefaultsReadsJSONAndHandlesMissing(t *testing.T) {
+	dir := t.TempDir()
+	missing := LoadDefaults(filepath.Join(dir, "missing.json"))
+	if missing.LightWallpaper != "" || missing.DarkWallpaper != "" {
+		t.Fatalf("expected empty defaults for missing file, got %+v", missing)
+	}
+
+	validPath := filepath.Join(dir, "defaults.json")
+	if err := os.WriteFile(validPath, []byte(`{"lightWallpaper":"/w/day.jpg","darkWallpaper":"/w/night.jpg"}`), 0o644); err != nil {
+		t.Fatalf("write defaults: %v", err)
+	}
+	got := LoadDefaults(validPath)
+	if got.LightWallpaper != "/w/day.jpg" || got.DarkWallpaper != "/w/night.jpg" {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{not json`), 0o644); err != nil {
+		t.Fatalf("write bad defaults: %v", err)
+	}
+	bad := LoadDefaults(badPath)
+	if bad.LightWallpaper != "" || bad.DarkWallpaper != "" {
+		t.Fatalf("expected empty defaults for malformed JSON, got %+v", bad)
 	}
 }

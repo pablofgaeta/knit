@@ -8,10 +8,12 @@ import (
 
 func TestResolveRespectsXDGEnvVars(t *testing.T) {
 	root := t.TempDir()
+	configHome := filepath.Join(root, "config")
 	dataHome := filepath.Join(root, "data")
 	stateHome := filepath.Join(root, "state")
 	runtimeDir := filepath.Join(root, "run")
 
+	t.Setenv("XDG_CONFIG_HOME", configHome)
 	t.Setenv("XDG_DATA_HOME", dataHome)
 	t.Setenv("XDG_STATE_HOME", stateHome)
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
@@ -23,6 +25,8 @@ func TestResolveRespectsXDGEnvVars(t *testing.T) {
 		got  string
 		want string
 	}{
+		{"ConfigDir", layout.ConfigDir, filepath.Join(configHome, "knit")},
+		{"DefaultsFile", layout.DefaultsFile(), filepath.Join(configHome, "knit", "defaults.json")},
 		{"DraftDir", layout.DraftDir(), filepath.Join(dataHome, "knit", "draft")},
 		{"SnapshotsDir", layout.SnapshotsDir(), filepath.Join(dataHome, "knit", "snapshots")},
 		{"ActiveLink", layout.ActiveLink(), filepath.Join(dataHome, "knit", "active")},

@@ -10,6 +10,7 @@ import (
 
 // Layout holds resolved XDG directories for a knit user environment.
 type Layout struct {
+	ConfigDir  string
 	DataDir    string
 	StateDir   string
 	RuntimeDir string
@@ -22,6 +23,11 @@ func Resolve() Layout {
 		if u, uErr := user.Current(); uErr == nil {
 			home = u.HomeDir
 		}
+	}
+
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if configHome == "" && home != "" {
+		configHome = filepath.Join(home, ".config")
 	}
 
 	dataHome := os.Getenv("XDG_DATA_HOME")
@@ -42,6 +48,7 @@ func Resolve() Layout {
 	}
 
 	return Layout{
+		ConfigDir:  filepath.Join(configHome, "knit"),
 		DataDir:    filepath.Join(dataHome, "knit"),
 		StateDir:   filepath.Join(stateHome, "knit"),
 		RuntimeDir: runtimeDir,
@@ -72,6 +79,7 @@ func EnsurePrivateDir(dir string) error {
 	return nil
 }
 
+func (l Layout) DefaultsFile() string      { return filepath.Join(l.ConfigDir, "defaults.json") }
 func (l Layout) DraftDir() string          { return filepath.Join(l.DataDir, "draft") }
 func (l Layout) SnapshotsDir() string      { return filepath.Join(l.DataDir, "snapshots") }
 func (l Layout) ActiveLink() string        { return filepath.Join(l.DataDir, "active") }

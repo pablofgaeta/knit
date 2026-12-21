@@ -70,7 +70,7 @@ func run(args []string) error {
 	case "inspect":
 		return runInspect(ctx, layout, runner, args[1:])
 	case "theme":
-		return runTheme(ctx, runner, args[1:])
+		return runTheme(ctx, layout, runner, args[1:])
 	case "dev":
 		return runDev(layout, args[1:])
 	case "run":
@@ -144,7 +144,7 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 	}
 }
 
-func runTheme(ctx context.Context, runner execx.Runner, args []string) error {
+func runTheme(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
 	if len(args) < 1 {
 		return errors.New("usage: knit theme <light|dark> [wallpaper-path]")
 	}
@@ -153,10 +153,20 @@ func runTheme(ctx context.Context, runner execx.Runner, args []string) error {
 		wallpaper = args[1]
 	}
 
+	defaults := theme.LoadDefaults(layout.DefaultsFile())
+	lightWP := os.Getenv("KNIT_LIGHT_WALLPAPER")
+	if lightWP == "" {
+		lightWP = defaults.LightWallpaper
+	}
+	darkWP := os.Getenv("KNIT_DARK_WALLPAPER")
+	if darkWP == "" {
+		darkWP = defaults.DarkWallpaper
+	}
+
 	applier := theme.Applier{
 		Runner:         runner,
-		LightWallpaper: os.Getenv("KNIT_LIGHT_WALLPAPER"),
-		DarkWallpaper:  os.Getenv("KNIT_DARK_WALLPAPER"),
+		LightWallpaper: lightWP,
+		DarkWallpaper:  darkWP,
 	}
 	return applier.Apply(ctx, theme.Scheme(args[0]), wallpaper)
 }

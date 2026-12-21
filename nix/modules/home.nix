@@ -55,6 +55,10 @@ in {
     ];
 
     xdg.configFile."quickshell".source = shellSource;
+    xdg.configFile."knit/defaults.json".text = builtins.toJSON {
+      lightWallpaper = cfg.lightWallpaper;
+      darkWallpaper = cfg.darkWallpaper;
+    };
 
     systemd.user.services.quickshell = {
       Unit = {

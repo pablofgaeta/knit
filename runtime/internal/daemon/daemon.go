@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 )
 
@@ -178,8 +179,9 @@ type permWaiter struct {
 type Server struct {
 	cfg Config
 
-	clientsMu sync.Mutex
-	clients   map[*clientConn]struct{}
+	clientsMu     sync.Mutex
+	clientsClosed bool
+	clients       map[*clientConn]struct{}
 
 	stateMu        sync.Mutex
 	closed         bool
@@ -211,7 +213,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.cfg.SocketPath == "" {
 		return errors.New("daemon socket path is required")
 	}
-	if err := ensurePrivateSocketDir(filepath.Dir(s.cfg.SocketPath)); err != nil {
+	if err := paths.EnsurePrivateDir(filepath.Dir(s.cfg.SocketPath)); err != nil {
 		return err
 	}
 	if err := cleanStaleSocket(s.cfg.SocketPath); err != nil {
@@ -274,7 +276,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// Enqueue initial state snapshot before registering for live broadcasts so
 	// clients always observe initial state first.
 	cc.send(s.snapshotState())
-	s.addClient(cc)
+	if !s.addClient(cc) {
+		cc.close()
+		return
+	}
 	defer func() {
 		s.removeClient(cc)
 		cc.close()
@@ -578,12 +583,16 @@ func (s *Server) cancelPrompt(ctx context.Context) {
 			go func() {
 				timer := time.NewTimer(cancelGraceTimeout)
 				defer timer.Stop()
-				<-timer.C
-				s.stateMu.Lock()
-				stillSame := s.activePromptID == promptID && s.busy
-				s.stateMu.Unlock()
-				if stillSame {
+				select {
+				case <-ctx.Done():
 					cancel()
+				case <-timer.C:
+					s.stateMu.Lock()
+					stillSame := s.activePromptID == promptID && s.busy
+					s.stateMu.Unlock()
+					if stillSame {
+						cancel()
+					}
 				}
 			}()
 		}
@@ -795,10 +804,14 @@ func (s *Server) snapshotState() Event {
 	return ev
 }
 
-func (s *Server) addClient(cc *clientConn) {
+func (s *Server) addClient(cc *clientConn) bool {
 	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
+	if s.clientsClosed {
+		return false
+	}
 	s.clients[cc] = struct{}{}
-	s.clientsMu.Unlock()
+	return true
 }
 
 func (s *Server) removeClient(cc *clientConn) {
@@ -809,6 +822,7 @@ func (s *Server) removeClient(cc *clientConn) {
 
 func (s *Server) closeAllClients() {
 	s.clientsMu.Lock()
+	s.clientsClosed = true
 	conns := make([]*clientConn, 0, len(s.clients))
 	for cc := range s.clients {
 		conns = append(conns, cc)
@@ -861,28 +875,6 @@ func defaultAgentFactory(workDir string) AgentFactory {
 	}
 }
 
-func ensurePrivateSocketDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create socket directory: %w", err)
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("stat socket directory: %w", err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("socket directory %s is not a real directory", dir)
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("socket directory %s is not owned by current user", dir)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("chmod socket directory %s: %w", dir, err)
-		}
-	}
-	return nil
-}
-
 func cleanStaleSocket(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -898,6 +890,9 @@ func cleanStaleSocket(path string) error {
 	if err == nil {
 		_ = conn.Close()
 		return fmt.Errorf("daemon already running on %s", path)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("probe existing socket %s: %w", path, err)
 	}
 	return os.Remove(path)
 }

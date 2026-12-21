@@ -400,6 +400,7 @@ func (c *Client) handleServerRequest(msg rpcEnvelope) {
 }
 
 func (c *Client) shutdownPending() {
+	c.cancel()
 	err := c.readErr
 	if err == nil {
 		err = io.EOF

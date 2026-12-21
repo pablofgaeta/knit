@@ -199,6 +199,7 @@ func runDev(layout paths.Layout, args []string) error {
 	}()
 
 	cmd := exec.Command("qs", "-p", absDir)
+	cmd.Env = append(os.Environ(), "KNIT_RUNTIME_DIR="+layout.RuntimeDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -275,9 +276,10 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 	}()
 
 	sup := watchdog.Supervisor{
-		ShellDir: shellDir,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
+		ShellDir:   shellDir,
+		RuntimeDir: layout.RuntimeDir,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
 		Recover: func(recCtx context.Context, stderrTail string) (string, error) {
 			reason := summarizeRecoveryReason(stderrTail)
 			res, err := store.Recover(recCtx, reason)
@@ -368,12 +370,17 @@ func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
 }
 
 func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []string) error {
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		cancelBytes, _ := json.Marshal(daemon.Command{Type: "cancel"})
-		_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		_, _ = conn.Write(append(cancelBytes, '\n'))
-		_ = conn.Close()
+		select {
+		case <-ctx.Done():
+			cancelBytes, _ := json.Marshal(daemon.Command{Type: "cancel"})
+			_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = conn.Write(append(cancelBytes, '\n'))
+			_ = conn.Close()
+		case <-done:
+		}
 	}()
 
 	cmdBytes, err := json.Marshal(daemon.Command{
@@ -399,7 +406,7 @@ func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []stri
 				case "update":
 					printSessionUpdate(ev.Update)
 				case "permission_request":
-					optID, cancelled := promptTerminalPermission(stdin, ev.ToolCall, ev.Options)
+					optID, cancelled := promptTerminalPermission(ctx, stdin, ev.ToolCall, ev.Options)
 					respBytes, _ := json.Marshal(daemon.Command{
 						Type:      "permission",
 						RequestID: ev.RequestID,
@@ -456,8 +463,8 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 		OnUpdate: func(u acp.SessionUpdate) {
 			printSessionUpdate(&u)
 		},
-		OnPermission: func(_ context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
-			optID, cancelled := promptTerminalPermission(stdin, &req.ToolCall, req.Options)
+		OnPermission: func(pCtx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
+			optID, cancelled := promptTerminalPermission(pCtx, stdin, &req.ToolCall, req.Options)
 			if cancelled || optID == "" {
 				return acp.CancelPermission(), nil
 			}
@@ -517,7 +524,7 @@ func printSessionUpdate(u *acp.SessionUpdate) {
 	}
 }
 
-func promptTerminalPermission(stdin *bufio.Reader, tc *acp.PermissionToolCall, options []acp.PermissionOption) (string, bool) {
+func promptTerminalPermission(ctx context.Context, stdin *bufio.Reader, tc *acp.PermissionToolCall, options []acp.PermissionOption) (string, bool) {
 	title := "tool call"
 	if tc != nil && tc.Title != "" {
 		title = tc.Title
@@ -527,10 +534,28 @@ func promptTerminalPermission(stdin *bufio.Reader, tc *acp.PermissionToolCall, o
 		fmt.Fprintf(os.Stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.OptionID)
 	}
 	fmt.Fprintf(os.Stderr, "Choose option number (or Enter to cancel): ")
-	line, err := stdin.ReadString('\n')
-	if err != nil {
-		return "", true
+
+	type readRes struct {
+		line string
+		err  error
 	}
+	lineCh := make(chan readRes, 1)
+	go func() {
+		line, err := stdin.ReadString('\n')
+		lineCh <- readRes{line: line, err: err}
+	}()
+
+	var line string
+	select {
+	case <-ctx.Done():
+		return "", true
+	case res := <-lineCh:
+		if res.err != nil {
+			return "", true
+		}
+		line = res.line
+	}
+
 	choice := strings.TrimSpace(line)
 	if choice == "" {
 		return "", true

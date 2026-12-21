@@ -35,9 +35,10 @@ type Process interface {
 
 // LaunchConfig configures a supervised shell invocation.
 type LaunchConfig struct {
-	ShellDir string
-	Stdout   io.Writer
-	Stderr   io.Writer
+	ShellDir   string
+	RuntimeDir string
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 // Launcher starts a child process.
@@ -69,6 +70,7 @@ type Event struct {
 type Supervisor struct {
 	Launcher        Launcher
 	ShellDir        string
+	RuntimeDir      string
 	CrashThreshold  int
 	CrashWindow     time.Duration
 	RestartBackoff  time.Duration
@@ -128,9 +130,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 		startedAt := s.now()
 		proc, err := launcher.Start(ctx, LaunchConfig{
-			ShellDir: s.ShellDir,
-			Stdout:   s.Stdout,
-			Stderr:   stderr,
+			ShellDir:   s.ShellDir,
+			RuntimeDir: s.RuntimeDir,
+			Stdout:     s.Stdout,
+			Stderr:     stderr,
 		})
 		if err != nil {
 			return fmt.Errorf("start shell: %w", err)
@@ -270,6 +273,9 @@ func (OSLauncher) Start(_ context.Context, cfg LaunchConfig) (Process, error) {
 		args = []string{"-p", cfg.ShellDir}
 	}
 	cmd := exec.Command("qs", args...)
+	if cfg.RuntimeDir != "" {
+		cmd.Env = append(os.Environ(), "KNIT_RUNTIME_DIR="+cfg.RuntimeDir)
+	}
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
 	// WaitDelay ensures Wait() returns promptly even if a descendant app launched
@@ -286,7 +292,13 @@ type osProcess struct {
 }
 
 func (p *osProcess) Wait() error {
-	return p.cmd.Wait()
+	err := p.cmd.Wait()
+	// A clean exit 0 whose stderr pipe was still held by a descendant app hits
+	// exec.ErrWaitDelay; treat that as a clean exit rather than a crash.
+	if errors.Is(err, exec.ErrWaitDelay) && p.cmd.ProcessState != nil && p.cmd.ProcessState.Success() {
+		return nil
+	}
+	return err
 }
 
 func (p *osProcess) Terminate() error {

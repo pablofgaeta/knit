@@ -356,3 +356,43 @@ func TestInitRepairsDanglingActiveSymlink(t *testing.T) {
 		t.Fatalf("expected valid active link after Init repair: %v", err)
 	}
 }
+
+func TestKeepAndUndoHandleReadOnlyNixStoreModesAndRejectAbsoluteSymlinks(t *testing.T) {
+	store, layout := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	roDir := filepath.Join(layout.DraftDir(), "themes", "readonly")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	roFile := filepath.Join(roDir, "theme.json")
+	if err := os.WriteFile(roFile, []byte(`{"name":"nix"}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(roDir, 0o755)
+	})
+
+	if _, err := store.Keep(ctx, "keep readonly theme"); err != nil {
+		t.Fatalf("Keep failed on read-only Nix-style dir: %v", err)
+	}
+	if _, err := store.Undo(ctx); err != nil {
+		t.Fatalf("Undo failed cleaning read-only dir: %v", err)
+	}
+
+	// Absolute symlink pointing inside draft/ must still be rejected so snapshots stay self-contained.
+	absLink := filepath.Join(layout.DraftDir(), "widgets", "abs.json")
+	if err := os.Symlink(filepath.Join(layout.DraftDir(), "prefs.json"), absLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Keep(ctx, "abs symlink"); err == nil {
+		t.Fatal("expected Keep to reject absolute symlink")
+	}
+}

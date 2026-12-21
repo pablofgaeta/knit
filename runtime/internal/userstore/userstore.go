@@ -82,7 +82,13 @@ func (s Store) withLock(fn func() error) error {
 	}
 	defer f.Close()
 
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
 		return err
 	}
 	defer func() {
@@ -218,6 +224,7 @@ func (s Store) keepLocked(ctx context.Context, message string) (string, error) {
 	staged := true
 	defer func() {
 		if staged {
+			chmodTreeWritable(stageDir)
 			_ = os.RemoveAll(stageDir)
 		}
 	}()
@@ -230,6 +237,11 @@ func (s Store) keepLocked(ctx context.Context, message string) (string, error) {
 	id := baseID
 	dest := filepath.Join(s.Layout.SnapshotsDir(), id)
 	for suffix := 1; ; suffix++ {
+		if _, statErr := os.Lstat(dest); statErr == nil {
+			id = fmt.Sprintf("%s-%d", baseID, suffix)
+			dest = filepath.Join(s.Layout.SnapshotsDir(), id)
+			continue
+		}
 		if err := os.Rename(stageDir, dest); err == nil {
 			staged = false
 			break
@@ -284,10 +296,10 @@ func (s Store) Undo(_ context.Context) (string, error) {
 			if err != nil {
 				return err
 			}
-			if err := syncDraftFromSnapshot(targetDir, s.Layout.DraftDir(), s.Layout.DataDir); err != nil {
+			if err := atomicSymlink(targetDir, s.Layout.ActiveLink()); err != nil {
 				return err
 			}
-			if err := atomicSymlink(targetDir, s.Layout.ActiveLink()); err != nil {
+			if err := syncDraftFromSnapshot(targetDir, s.Layout.DraftDir(), s.Layout.DataDir); err != nil {
 				return err
 			}
 			if err := s.writeOverlayStatus(OverlayStatus{
@@ -622,6 +634,10 @@ func copyTree(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	evalSrc, err := filepath.EvalSymlinks(absSrc)
+	if err != nil {
+		return err
+	}
 	return filepath.WalkDir(absSrc, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -642,21 +658,28 @@ func copyTree(src, dst string) error {
 			if info, iErr := d.Info(); iErr == nil {
 				perm = info.Mode().Perm()
 			}
-			return os.MkdirAll(target, perm)
+			// Ensure owner rwx so read-only /nix/store directories stay writable in draft/snapshots.
+			return os.MkdirAll(target, perm|0o700)
 
 		case typ&fs.ModeSymlink != 0:
 			linkTarget, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
-			// Reject symlinks that escape the source tree.
-			resolved := linkTarget
-			if !filepath.IsAbs(resolved) {
-				resolved = filepath.Join(filepath.Dir(path), resolved)
+			if filepath.IsAbs(linkTarget) {
+				return fmt.Errorf("refusing to copy absolute symlink: %s -> %s", rel, linkTarget)
 			}
-			resolved = filepath.Clean(resolved)
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(path), linkTarget))
 			if resolved != absSrc && !strings.HasPrefix(resolved, absSrc+string(filepath.Separator)) {
 				return fmt.Errorf("refusing to copy symlink escaping tree: %s -> %s", rel, linkTarget)
+			}
+			if evalTarget, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
+				if evalTarget != evalSrc && !strings.HasPrefix(evalTarget, evalSrc+string(filepath.Separator)) {
+					return fmt.Errorf("refusing to copy symlink resolving outside tree: %s -> %s", rel, linkTarget)
+				}
+				if info, sErr := os.Stat(evalTarget); sErr == nil && info.IsDir() {
+					return fmt.Errorf("refusing to copy directory symlink: %s -> %s", rel, linkTarget)
+				}
 			}
 			return os.Symlink(linkTarget, target)
 
@@ -669,7 +692,8 @@ func copyTree(src, dst string) error {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(target, data, info.Mode().Perm())
+			// Ensure owner write bit so read-only /nix/store files can be overwritten/cleaned up.
+			return os.WriteFile(target, data, info.Mode().Perm()|0o200)
 
 		default:
 			// Skip special files (FIFOs, sockets, device nodes).
@@ -678,12 +702,27 @@ func copyTree(src, dst string) error {
 	})
 }
 
+func chmodTreeWritable(root string) {
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+}
+
 func syncDraftFromSnapshot(snapshotDir, draftDir, dataDir string) error {
 	stageDir, err := os.MkdirTemp(dataDir, ".draft-sync-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stageDir)
+	defer func() {
+		chmodTreeWritable(stageDir)
+		_ = os.RemoveAll(stageDir)
+	}()
 
 	if err := copyTree(snapshotDir, stageDir); err != nil {
 		return err
@@ -697,7 +736,9 @@ func syncDraftFromSnapshot(snapshotDir, draftDir, dataDir string) error {
 		if entry.Name() == ".jj" || entry.Name() == ".git" {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(draftDir, entry.Name())); err != nil {
+		p := filepath.Join(draftDir, entry.Name())
+		chmodTreeWritable(p)
+		if err := os.RemoveAll(p); err != nil {
 			return err
 		}
 	}

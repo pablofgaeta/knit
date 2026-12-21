@@ -34,11 +34,11 @@ type StdioTransport struct {
 	stdout *os.File
 
 	closeOnce sync.Once
-	waitCh    chan error
 }
 
 // StartStdio spawns an ACP server process using explicit os.Pipe pairs so cmd.Wait()
 // never races with concurrent stdout reads or drops trailing bytes on exit.
+// Reaping is deferred to Close() so the child PID cannot be recycled before Close() signals -pid.
 func StartStdio(command []string, dir string, stderr io.Writer) (*StdioTransport, error) {
 	if len(command) == 0 {
 		return nil, errors.New("acp agent command is empty")
@@ -80,16 +80,11 @@ func StartStdio(command []string, dir string, stderr io.Writer) (*StdioTransport
 	_ = inR.Close()
 	_ = outW.Close()
 
-	t := &StdioTransport{
+	return &StdioTransport{
 		cmd:    cmd,
 		stdin:  inW,
 		stdout: outR,
-		waitCh: make(chan error, 1),
-	}
-	go func() {
-		t.waitCh <- cmd.Wait()
-	}()
-	return t, nil
+	}, nil
 }
 
 func (t *StdioTransport) Read(p []byte) (int, error) {
@@ -100,7 +95,7 @@ func (t *StdioTransport) Write(p []byte) (int, error) {
 	return t.stdin.Write(p)
 }
 
-// Close closes stdio pipes and terminates the child process group cleanly.
+// Close closes stdio pipes, terminates the child process group, and reaps the child process.
 func (t *StdioTransport) Close() error {
 	t.closeOnce.Do(func() {
 		_ = t.stdin.Close()
@@ -108,11 +103,17 @@ func (t *StdioTransport) Close() error {
 		if t.cmd.Process != nil {
 			pid := t.cmd.Process.Pid
 			_ = syscall.Kill(-pid, syscall.SIGTERM)
+
+			waitCh := make(chan error, 1)
+			go func() {
+				waitCh <- t.cmd.Wait()
+			}()
+
 			select {
-			case <-t.waitCh:
+			case <-waitCh:
 			case <-time.After(2 * time.Second):
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				<-t.waitCh
+				<-waitCh
 			}
 		}
 

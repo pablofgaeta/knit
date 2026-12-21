@@ -825,23 +825,7 @@ PanelWindow {
                     }
 
                     Text {
-                        visible: !Theme.previewing && Agent.messages.count > 0 && !Agent.busy
-                        text: "Preview"
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.textXs
-                        color: prevFootMouse.containsMouse ? Theme.inkPrimary : Theme.accent
-
-                        MouseArea {
-                            id: prevFootMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: Agent.overlayAction("preview", "")
-                        }
-                    }
-
-                    Text {
-                        visible: Agent.messages.count > 0 && !Agent.busy
+                        visible: !Agent.busy && Theme.previewing && Agent.messages.count > 0
                         text: "·"
                         font.pixelSize: Theme.textXs
                         color: Theme.inkMuted

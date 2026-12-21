@@ -30,6 +30,7 @@ SERVICE_WAS_ACTIVE=0
 
 cleanup() {
   local rc=$?
+  trap '' INT TERM
   if [[ -n "$WATCH_PID" ]]; then
     kill "$WATCH_PID" 2>/dev/null || true
     wait "$WATCH_PID" 2>/dev/null || true
@@ -364,19 +365,29 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
   SOCK3="$S3/run/knit/knit.sock"
   wait_for_socket "$SOCK3"
 
-  # Poll until real qs IPC responds.
-  IPC_STATE=""
-  for _ in $(seq 1 50); do
-    if IPC_STATE="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state 2>/dev/null)"; then
-      break
-    fi
-    sleep 0.1
-  done
-  [[ -n "$IPC_STATE" ]] || {
+  wait_for_ipc_state() {
+    local expr="$1"
+    local desc="$2"
+    local out=""
+    local i
+    for i in $(seq 1 80); do
+      if out="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state 2>/dev/null)" && [[ -n "$out" ]]; then
+        if python3 - "$out" "$expr" <<'PY' 2>/dev/null; then
+import json, sys
+data = json.loads(sys.argv[1])
+sys.exit(0 if eval(sys.argv[2], {"__builtins__": {}}, {"d": data}) else 1)
+PY
+          return 0
+        fi
+      fi
+      sleep 0.1
+    done
     cat "$S3/live.log" >&2
-    fail "timed out waiting for live qs IPC state"
+    fail "timed out waiting for live qs IPC state ($desc); last response: ${out:-<none>}"
   }
-  assert_json "$IPC_STATE" "not d.get('previewing') and d.get('agentConnected') is True" "live qs IPC state"
+
+  # Poll until real qs IPC responds and connects to knit.sock.
+  wait_for_ipc_state "not d.get('previewing') and d.get('agentConnected') is True" "initial live state"
 
   # Preview a valid user widget AND a deliberately broken user widget to confirm
   # error-isolated UserWidgetSlot keeps the shell alive.
@@ -394,15 +405,10 @@ EOF
 EOF
 
   env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user preview >/dev/null
-  sleep 1.0
-
-  IPC_PREVIEW="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state)"
-  assert_json "$IPC_PREVIEW" "d.get('previewing') is True" "live qs survived preview with broken widget"
+  wait_for_ipc_state "d.get('previewing') is True" "live preview with broken widget"
 
   env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user undo >/dev/null
-  sleep 0.5
-  IPC_UNDONE="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state)"
-  assert_json "$IPC_UNDONE" "not d.get('previewing')" "live qs undo restored state"
+  wait_for_ipc_state "not d.get('previewing')" "live undo restored state"
 
   kill -TERM "$SUP_PID"
   wait "$SUP_PID" || true

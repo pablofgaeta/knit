@@ -41,8 +41,14 @@ Singleton {
         printErrors: false
         watchChanges: true
         onFileChanged: reload()
-        onLoaded: root.syncSystemTheme()
-        onLoadFailed: root.syncSystemTheme()
+        onLoaded: {
+            root._stateReady = true;
+            root.syncSystemTheme();
+        }
+        onLoadFailed: {
+            root._stateReady = true;
+            root.syncSystemTheme();
+        }
         onAdapterUpdated: writeAdapter()
 
         JsonAdapter {
@@ -89,6 +95,7 @@ Singleton {
         id: themeSync
     }
 
+    property bool _stateReady: false
     property string _defaultFileLightWallpaper: ""
     property string _defaultFileDarkWallpaper: ""
     property var _userWidgets: []
@@ -219,7 +226,8 @@ Singleton {
             const parsed = JSON.parse(raw);
             root._defaultFileLightWallpaper = (parsed && typeof parsed.lightWallpaper === "string") ? parsed.lightWallpaper : "";
             root._defaultFileDarkWallpaper = (parsed && typeof parsed.darkWallpaper === "string") ? parsed.darkWallpaper : "";
-            root.syncSystemTheme();
+            if (root._stateReady)
+                root.syncSystemTheme();
         } catch (e) {
             console.warn("knit: failed to parse defaults.json:", e);
             root._defaultFileLightWallpaper = "";

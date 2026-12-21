@@ -1,0 +1,4 @@
+singleton ShellState 1.0 ShellState.qml
+singleton Time 1.0 Time.qml
+singleton Audio 1.0 Audio.qml
+singleton Compositor 1.0 Compositor.qml

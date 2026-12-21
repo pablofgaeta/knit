@@ -273,9 +273,14 @@ func (OSLauncher) Start(_ context.Context, cfg LaunchConfig) (Process, error) {
 		args = []string{"-p", cfg.ShellDir}
 	}
 	cmd := exec.Command("qs", args...)
+	env := os.Environ()
 	if cfg.RuntimeDir != "" {
-		cmd.Env = append(os.Environ(), "KNIT_RUNTIME_DIR="+cfg.RuntimeDir)
+		env = append(env, "KNIT_RUNTIME_DIR="+cfg.RuntimeDir)
 	}
+	if os.Getenv("QT_QPA_PLATFORMTHEME") == "" {
+		env = append(env, "QT_QPA_PLATFORMTHEME=xdgdesktopportal")
+	}
+	cmd.Env = env
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
 	// WaitDelay ensures Wait() returns promptly even if a descendant app launched

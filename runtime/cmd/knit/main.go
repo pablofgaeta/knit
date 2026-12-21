@@ -201,7 +201,11 @@ func runDev(layout paths.Layout, args []string) error {
 	}()
 
 	cmd := exec.Command("qs", "-p", absDir)
-	cmd.Env = append(os.Environ(), "KNIT_RUNTIME_DIR="+layout.RuntimeDir)
+	env := append(os.Environ(), "KNIT_RUNTIME_DIR="+layout.RuntimeDir)
+	if os.Getenv("QT_QPA_PLATFORMTHEME") == "" {
+		env = append(env, "QT_QPA_PLATFORMTHEME=xdgdesktopportal")
+	}
+	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -251,6 +255,16 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 			return fmt.Errorf("shell.qml not found in %s", absDir)
 		}
 		shellDir = absDir
+		if err := paths.EnsurePrivateDir(layout.RuntimeDir); err != nil {
+			return err
+		}
+		devFile := layout.DevPathFile()
+		if err := os.WriteFile(devFile, []byte(absDir), 0o600); err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.Remove(devFile)
+		}()
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)

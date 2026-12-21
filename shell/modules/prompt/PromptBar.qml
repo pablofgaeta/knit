@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Dialogs
 import Quickshell
 import Quickshell.Wayland
 import "../../theme"
@@ -78,25 +77,6 @@ PanelWindow {
             return Array.isArray(parsed) ? parsed : [];
         } catch (e) {
             return [];
-        }
-    }
-
-    FileDialog {
-        id: imagePicker
-        title: "Attach image"
-        fileMode: FileDialog.OpenFiles
-        nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif)"]
-        onVisibleChanged: {
-            if (!visible && ShellState.pickingFiles)
-                ShellState.pickingFiles = false;
-        }
-        onAccepted: {
-            ShellState.pickingFiles = false;
-            for (let i = 0; i < selectedFiles.length; i++)
-                Agent.addAttachment(String(selectedFiles[i]));
-        }
-        onRejected: {
-            ShellState.pickingFiles = false;
         }
     }
 
@@ -286,10 +266,7 @@ PanelWindow {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                ShellState.pickingFiles = true;
-                                imagePicker.open();
-                            }
+                            onClicked: ShellState.openImagePicker()
                         }
                     }
 

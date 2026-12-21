@@ -10,6 +10,13 @@ Singleton {
     property bool pickingFiles: false
     property bool barVisible: true
 
+    signal imagePickerRequested()
+
+    function openImagePicker(): void {
+        pickingFiles = true;
+        imagePickerRequested();
+    }
+
     function toggleDrawer(): void {
         setDrawerOpen(!drawerOpen);
     }

@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -198,11 +199,23 @@ type sessionUpdateWire struct {
 	SessionID     string          `json:"sessionId"`
 	SessionUpdate string          `json:"sessionUpdate"`
 	Update        json.RawMessage `json:"update"`
-	Content       *ContentBlock   `json:"content"`
+	Content       json.RawMessage `json:"content"`
 	ToolCallID    string          `json:"toolCallId"`
 	Title         string          `json:"title"`
 	Kind          string          `json:"kind"`
 	Status        string          `json:"status"`
+}
+
+func decodeContentBlock(raw json.RawMessage) *ContentBlock {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var blk ContentBlock
+	if err := json.Unmarshal(trimmed, &blk); err != nil {
+		return nil
+	}
+	return &blk
 }
 
 func parseSessionUpdate(raw json.RawMessage) (SessionUpdate, error) {
@@ -217,13 +230,13 @@ func parseSessionUpdate(raw json.RawMessage) (SessionUpdate, error) {
 	}
 
 	// ACP v1 nests update fields under `update`; also support flat payloads gracefully.
-	if len(top.Update) > 0 && string(top.Update) != "null" {
+	if len(top.Update) > 0 && string(bytes.TrimSpace(top.Update)) != "null" {
 		var nested sessionUpdateWire
 		if err := json.Unmarshal(top.Update, &nested); err != nil {
 			return SessionUpdate{}, err
 		}
 		out.Kind = nested.SessionUpdate
-		out.Content = nested.Content
+		out.Content = decodeContentBlock(nested.Content)
 		out.ToolCallID = nested.ToolCallID
 		out.Title = nested.Title
 		out.ToolKind = nested.Kind
@@ -232,7 +245,7 @@ func parseSessionUpdate(raw json.RawMessage) (SessionUpdate, error) {
 	}
 
 	out.Kind = top.SessionUpdate
-	out.Content = top.Content
+	out.Content = decodeContentBlock(top.Content)
 	out.ToolCallID = top.ToolCallID
 	out.Title = top.Title
 	out.ToolKind = top.Kind

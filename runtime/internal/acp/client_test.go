@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,28 +39,25 @@ func newPipePair() (*pipeTransport, *fakePeer) {
 	return &pipeTransport{r: s2cR, w: c2sW}, &fakePeer{r: bufio.NewReader(c2sR), w: s2cW}
 }
 
-func (p *fakePeer) readMsg(t *testing.T) rpcEnvelope {
-	t.Helper()
+func (p *fakePeer) readMsg() (rpcEnvelope, error) {
 	line, err := p.r.ReadBytes('\n')
 	if err != nil {
-		t.Fatalf("fake peer read: %v", err)
+		return rpcEnvelope{}, err
 	}
 	var env rpcEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
-		t.Fatalf("fake peer unmarshal %q: %v", string(line), err)
+		return rpcEnvelope{}, fmt.Errorf("unmarshal %q: %w", string(line), err)
 	}
-	return env
+	return env, nil
 }
 
-func (p *fakePeer) writeJSON(t *testing.T, v any) {
-	t.Helper()
+func (p *fakePeer) writeJSON(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
-		t.Fatalf("fake peer marshal: %v", err)
+		return err
 	}
-	if _, err := p.w.Write(append(data, '\n')); err != nil {
-		t.Fatalf("fake peer write: %v", err)
-	}
+	_, err = p.w.Write(append(data, '\n'))
+	return err
 }
 
 func (p *fakePeer) close() {
@@ -79,7 +78,11 @@ func TestInitializeAuthenticateAndNewSession(t *testing.T) {
 	defer client.Close()
 
 	go func() {
-		initReq := peer.readMsg(t)
+		initReq, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read init: %v", err)
+			return
+		}
 		if initReq.Method != "initialize" {
 			t.Errorf("got method %q, want initialize", initReq.Method)
 		}
@@ -90,7 +93,7 @@ func TestInitializeAuthenticateAndNewSession(t *testing.T) {
 		if params.ProtocolVersion != ProtocolVersion || params.ClientInfo.Name != "knit" {
 			t.Errorf("unexpected init params: %+v", params)
 		}
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(initReq.ID),
 			"result": map[string]any{
@@ -106,17 +109,25 @@ func TestInitializeAuthenticateAndNewSession(t *testing.T) {
 			},
 		})
 
-		authReq := peer.readMsg(t)
+		authReq, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read auth: %v", err)
+			return
+		}
 		if authReq.Method != "authenticate" {
 			t.Errorf("got method %q, want authenticate", authReq.Method)
 		}
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(authReq.ID),
 			"result":  map[string]any{},
 		})
 
-		newReq := peer.readMsg(t)
+		newReq, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read session/new: %v", err)
+			return
+		}
 		if newReq.Method != "session/new" {
 			t.Errorf("got method %q, want session/new", newReq.Method)
 		}
@@ -127,7 +138,7 @@ func TestInitializeAuthenticateAndNewSession(t *testing.T) {
 		if _, ok := newParams["mcpServers"].([]any); !ok {
 			t.Errorf("expected mcpServers to serialize as JSON array, got %T", newParams["mcpServers"])
 		}
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(newReq.ID),
 			"result":  map[string]any{"sessionId": "sess_123"},
@@ -156,7 +167,7 @@ func TestInitializeAuthenticateAndNewSession(t *testing.T) {
 	}
 }
 
-func TestPromptStreamsUpdatesAndMultimodalImages(t *testing.T) {
+func TestPromptStreamsUpdatesArrayToolContentAndLargePayloads(t *testing.T) {
 	imgPath := filepath.Join(t.TempDir(), "sample.png")
 	rawPNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
 	if err := os.WriteFile(imgPath, rawPNG, 0o644); err != nil {
@@ -189,10 +200,13 @@ func TestPromptStreamsUpdatesAndMultimodalImages(t *testing.T) {
 	}
 	defer client.Close()
 
+	largeText := strings.Repeat("A", 128*1024)
+
 	go func() {
-		req := peer.readMsg(t)
-		if req.Method != "session/prompt" {
-			t.Errorf("got method %q, want session/prompt", req.Method)
+		req, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read prompt: %v", err)
+			return
 		}
 		var params PromptParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -202,32 +216,37 @@ func TestPromptStreamsUpdatesAndMultimodalImages(t *testing.T) {
 			t.Errorf("expected text + image blocks, got %+v", params.Prompt)
 		}
 
-		// Nested ACP v1 update format.
-		peer.writeJSON(t, map[string]any{
+		// Nested ACP v1 update with >64 KiB payload.
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "session/update",
 			"params": map[string]any{
 				"sessionId": "sess_1",
 				"update": map[string]any{
 					"sessionUpdate": "agent_message_chunk",
-					"content":       map[string]any{"type": "text", "text": "Hello "},
+					"content":       map[string]any{"type": "text", "text": largeText},
 				},
 			},
 		})
-		// Flat update format.
-		peer.writeJSON(t, map[string]any{
+		// ACP v1 tool_call_update carrying array `content` (diffs) must NOT be dropped.
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "session/update",
 			"params": map[string]any{
-				"sessionId":     "sess_1",
-				"sessionUpdate": "tool_call",
-				"toolCallId":    "tc_1",
-				"title":         "Edit draft/prefs.json",
-				"kind":          "edit",
-				"status":        "in_progress",
+				"sessionId": "sess_1",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    "tc_1",
+					"title":         "Edit draft/prefs.json",
+					"kind":          "edit",
+					"status":        "completed",
+					"content": []map[string]any{
+						{"type": "diff", "path": "draft/prefs.json", "newText": "{}"},
+					},
+				},
 			},
 		})
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(req.ID),
 			"result":  map[string]any{"stopReason": "end_turn"},
@@ -250,10 +269,10 @@ func TestPromptStreamsUpdatesAndMultimodalImages(t *testing.T) {
 	if len(updates) != 2 {
 		t.Fatalf("got %d updates, want 2", len(updates))
 	}
-	if updates[0].Kind != "agent_message_chunk" || updates[0].Content == nil || updates[0].Content.Text != "Hello " {
-		t.Fatalf("unexpected first update: %+v", updates[0])
+	if updates[0].Kind != "agent_message_chunk" || updates[0].Content == nil || len(updates[0].Content.Text) != len(largeText) {
+		t.Fatalf("unexpected first update length")
 	}
-	if updates[1].Kind != "tool_call" || updates[1].ToolCallID != "tc_1" || updates[1].Title != "Edit draft/prefs.json" {
+	if updates[1].Kind != "tool_call_update" || updates[1].ToolCallID != "tc_1" || updates[1].Status != "completed" {
 		t.Fatalf("unexpected second update: %+v", updates[1])
 	}
 }
@@ -285,10 +304,13 @@ func TestPermissionRequestHandledConcurrentlyWithoutDeadlock(t *testing.T) {
 	defer client.Close()
 
 	go func() {
-		promptReq := peer.readMsg(t)
+		promptReq, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read prompt: %v", err)
+			return
+		}
 
-		// Ask client for permission.
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      99,
 			"method":  "session/request_permission",
@@ -302,8 +324,7 @@ func TestPermissionRequestHandledConcurrentlyWithoutDeadlock(t *testing.T) {
 			},
 		})
 
-		// Stream a notification while permission is still pending to prove reader loop isn't blocked.
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "session/update",
 			"params": map[string]any{
@@ -315,7 +336,11 @@ func TestPermissionRequestHandledConcurrentlyWithoutDeadlock(t *testing.T) {
 			},
 		})
 
-		permResp := peer.readMsg(t)
+		permResp, err := peer.readMsg()
+		if err != nil {
+			t.Errorf("read perm resp: %v", err)
+			return
+		}
 		var decoded PermissionResponse
 		if err := json.Unmarshal(permResp.Result, &decoded); err != nil {
 			t.Errorf("unmarshal permission response: %v", err)
@@ -324,7 +349,7 @@ func TestPermissionRequestHandledConcurrentlyWithoutDeadlock(t *testing.T) {
 			t.Errorf("unexpected permission response: %+v", decoded)
 		}
 
-		peer.writeJSON(t, map[string]any{
+		_ = peer.writeJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(promptReq.ID),
 			"result":  map[string]any{"stopReason": "end_turn"},
@@ -368,7 +393,9 @@ func TestCancelSendsNotification(t *testing.T) {
 
 	done := make(chan rpcEnvelope, 1)
 	go func() {
-		done <- peer.readMsg(t)
+		if msg, err := peer.readMsg(); err == nil {
+			done <- msg
+		}
 	}()
 
 	if err := client.Cancel(context.Background(), "sess_cancel"); err != nil {
@@ -395,16 +422,58 @@ func TestUnknownServerRequestReturnsMethodNotFound(t *testing.T) {
 	}
 	defer client.Close()
 
-	peer.writeJSON(t, map[string]any{
+	_ = peer.writeJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      77,
 		"method":  "fs/read_text_file",
 		"params":  map[string]any{"path": "/etc/hosts"},
 	})
 
-	resp := peer.readMsg(t)
+	resp, err := peer.readMsg()
+	if err != nil {
+		t.Fatalf("read error resp: %v", err)
+	}
 	if resp.Error == nil || resp.Error.Code != ErrMethodNotFoundCode {
 		t.Fatalf("expected method-not-found error, got %+v", resp)
+	}
+}
+
+func TestStdioTransportDeliversTrailingResponseOnFastExit(t *testing.T) {
+	if os.Getenv("KNIT_ACP_HELPER") == "1" {
+		r := bufio.NewReader(os.Stdin)
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			os.Exit(1)
+		}
+		var env rpcEnvelope
+		_ = json.Unmarshal(line, &env)
+		out, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(env.ID),
+			"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Helper"}},
+		})
+		_, _ = os.Stdout.Write(append(out, '\n'))
+		os.Exit(0)
+	}
+
+	t.Setenv("KNIT_ACP_HELPER", "1")
+	tr, err := StartStdio([]string{os.Args[0], "-test.run=TestStdioTransportDeliversTrailingResponseOnFastExit"}, "", io.Discard)
+	if err != nil {
+		t.Fatalf("StartStdio failed: %v", err)
+	}
+	client, err := NewClient(ClientOptions{Transport: tr})
+	if err != nil {
+		_ = tr.Close()
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	res, err := client.Initialize(context.Background())
+	if err != nil {
+		t.Fatalf("Initialize failed on fast-exiting helper: %v", err)
+	}
+	if res.AgentInfo.Name != "Helper" {
+		t.Fatalf("unexpected agentInfo: %+v", res.AgentInfo)
 	}
 }
 

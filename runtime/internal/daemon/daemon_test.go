@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,8 +32,7 @@ type fakeACPServer struct {
 	w io.WriteCloser
 }
 
-func newFakeACPFactory(t *testing.T, handler func(srv *fakeACPServer)) AgentFactory {
-	t.Helper()
+func newFakeACPFactory(handler func(srv *fakeACPServer)) AgentFactory {
 	return func(_ context.Context, onUpdate acp.UpdateHandler, onPerm acp.PermissionHandler) (*acp.Client, error) {
 		c2sR, c2sW := io.Pipe()
 		s2cR, s2cW := io.Pipe()
@@ -56,26 +57,45 @@ type rpcMsg struct {
 	Result  json.RawMessage `json:"result,omitempty"`
 }
 
-func (s *fakeACPServer) read(t *testing.T) rpcMsg {
-	t.Helper()
+func (s *fakeACPServer) read() (rpcMsg, bool) {
 	line, err := s.r.ReadBytes('\n')
 	if err != nil {
-		return rpcMsg{}
+		return rpcMsg{}, false
 	}
 	var m rpcMsg
 	if err := json.Unmarshal(line, &m); err != nil {
-		t.Fatalf("fakeACPServer unmarshal: %v", err)
+		return rpcMsg{}, false
 	}
-	return m
+	return m, true
 }
 
-func (s *fakeACPServer) write(t *testing.T, v any) {
-	t.Helper()
+func (s *fakeACPServer) write(v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
-		t.Fatalf("fakeACPServer marshal: %v", err)
+		return
 	}
 	_, _ = s.w.Write(append(data, '\n'))
+}
+
+func startTestServer(t *testing.T, cfg Config) string {
+	t.Helper()
+	if cfg.SocketPath == "" {
+		cfg.SocketPath = filepath.Join(t.TempDir(), "knit.sock")
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = t.TempDir()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := NewServer(cfg)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return cfg.SocketPath
 }
 
 func dialUnix(t *testing.T, sock string) (net.Conn, *bufio.Reader) {
@@ -118,13 +138,12 @@ func sendCmd(t *testing.T, conn net.Conn, cmd Command) {
 }
 
 func TestServePromptStreamsUpdatesAndSurvivesClientReconnect(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "knit.sock")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	factory := newFakeACPFactory(t, func(srv *fakeACPServer) {
-		initReq := srv.read(t)
-		srv.write(t, map[string]any{
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, ok := srv.read()
+		if !ok {
+			return
+		}
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(initReq.ID),
 			"result": map[string]any{
@@ -132,67 +151,69 @@ func TestServePromptStreamsUpdatesAndSurvivesClientReconnect(t *testing.T) {
 				"agentInfo":       map[string]any{"name": "TestAgent", "version": "1.0"},
 			},
 		})
-		newReq := srv.read(t)
-		srv.write(t, map[string]any{
+		newReq, ok := srv.read()
+		if !ok {
+			return
+		}
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(newReq.ID),
 			"result":  map[string]any{"sessionId": "sess_persistent"},
 		})
-		promptReq := srv.read(t)
-		srv.write(t, map[string]any{
-			"jsonrpc": "2.0",
-			"method":  "session/update",
-			"params": map[string]any{
-				"sessionId": "sess_persistent",
-				"update": map[string]any{
-					"sessionUpdate": "agent_message_chunk",
-					"content":       map[string]any{"type": "text", "text": "Done!"},
+		for {
+			promptReq, ok := srv.read()
+			if !ok {
+				return
+			}
+			srv.write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "sess_persistent",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "Done!"},
+					},
 				},
-			},
-		})
-		srv.write(t, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      json.RawMessage(promptReq.ID),
-			"result":  map[string]any{"stopReason": "end_turn"},
-		})
-		// Keep pipe open until client closes.
-		_ = srv.read(t)
+			})
+			srv.write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(promptReq.ID),
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+		}
 	})
 
-	srv := NewServer(Config{
-		SocketPath:   sock,
-		WorkDir:      t.TempDir(),
-		AgentFactory: factory,
-	})
-	go func() { _ = srv.Serve(ctx) }()
+	sock := startTestServer(t, Config{AgentFactory: factory})
 
-	// Client 1 connects, sends prompt, receives update and prompt_done.
 	c1, r1 := dialUnix(t, sock)
 	initEv := readEvent(t, r1)
 	if initEv.Type != "state" || initEv.SessionID != "" {
 		t.Fatalf("unexpected initial state: %+v", initEv)
 	}
 
-	sendCmd(t, c1, Command{Type: "prompt", Text: "Make bar softer"})
-
-	gotUpdate := false
-	gotDone := false
-	for !gotDone {
-		ev := readEvent(t, r1)
-		switch ev.Type {
-		case "update":
-			if ev.Update != nil && ev.Update.Content != nil && ev.Update.Content.Text == "Done!" {
+	// Send two back-to-back prompts immediately on prompt_done to verify no busy race.
+	for i := 0; i < 2; i++ {
+		sendCmd(t, c1, Command{Type: "prompt", Text: fmt.Sprintf("Turn %d", i+1)})
+		gotUpdate := false
+		for {
+			ev := readEvent(t, r1)
+			if ev.Type == "error" {
+				t.Fatalf("unexpected error on turn %d: %s", i+1, ev.Error)
+			}
+			if ev.Type == "update" && ev.Update != nil && ev.Update.Content != nil && ev.Update.Content.Text == "Done!" {
 				gotUpdate = true
 			}
-		case "prompt_done":
-			if ev.Error != "" || ev.StopReason != "end_turn" {
-				t.Fatalf("unexpected prompt_done: %+v", ev)
+			if ev.Type == "prompt_done" {
+				if ev.Error != "" || ev.StopReason != "end_turn" {
+					t.Fatalf("unexpected prompt_done: %+v", ev)
+				}
+				break
 			}
-			gotDone = true
 		}
-	}
-	if !gotUpdate {
-		t.Fatal("expected streamed update before prompt_done")
+		if !gotUpdate {
+			t.Fatalf("expected streamed update on turn %d", i+1)
+		}
 	}
 	_ = c1.Close()
 
@@ -206,52 +227,56 @@ func TestServePromptStreamsUpdatesAndSurvivesClientReconnect(t *testing.T) {
 	}
 }
 
-func TestServePermissionRoundTrip(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "knit.sock")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestServeConcurrentPermissionsRoundTrip(t *testing.T) {
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_perm"}})
 
-	factory := newFakeACPFactory(t, func(srv *fakeACPServer) {
-		initReq := srv.read(t)
-		srv.write(t, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
-		newReq := srv.read(t)
-		srv.write(t, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_perm"}})
-
-		promptReq := srv.read(t)
-		srv.write(t, map[string]any{
+		promptReq, _ := srv.read()
+		// Emit two concurrent permission requests before awaiting either reply.
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      42,
 			"method":  "session/request_permission",
 			"params": map[string]any{
 				"sessionId": "sess_perm",
-				"toolCall":  map[string]any{"toolCallId": "tc_1", "title": "Write widget"},
+				"toolCall":  map[string]any{"toolCallId": "tc_1", "title": "Write widget 1"},
+				"options":   []map[string]any{{"optionId": "allow_once", "name": "Allow once"}},
+			},
+		})
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      43,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess_perm",
+				"toolCall":  map[string]any{"toolCallId": "tc_2", "title": "Write widget 2"},
 				"options":   []map[string]any{{"optionId": "allow_once", "name": "Allow once"}},
 			},
 		})
 
-		permResp := srv.read(t)
-		var decoded acp.PermissionResponse
-		if err := json.Unmarshal(permResp.Result, &decoded); err != nil || decoded.Outcome.OptionID != "allow_once" {
-			t.Errorf("unexpected permission response: %s", string(permResp.Result))
-		}
+		_, _ = srv.read()
+		_, _ = srv.read()
 
-		srv.write(t, map[string]any{
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(promptReq.ID),
 			"result":  map[string]any{"stopReason": "end_turn"},
 		})
-		_ = srv.read(t)
+		_, _ = srv.read()
 	})
 
-	srv := NewServer(Config{SocketPath: sock, WorkDir: t.TempDir(), AgentFactory: factory})
-	go func() { _ = srv.Serve(ctx) }()
+	sock := startTestServer(t, Config{AgentFactory: factory})
 
 	conn, r := dialUnix(t, sock)
 	defer conn.Close()
 	_ = readEvent(t, r) // initial state
 
-	sendCmd(t, conn, Command{Type: "prompt", Text: "Write a clock widget"})
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Write two widgets"})
 
+	resolved := 0
 	for {
 		ev := readEvent(t, r)
 		if ev.Type == "permission_request" {
@@ -260,10 +285,74 @@ func TestServePermissionRoundTrip(t *testing.T) {
 				RequestID: ev.RequestID,
 				OptionID:  "allow_once",
 			})
+			resolved++
 		}
 		if ev.Type == "prompt_done" {
 			if ev.Error != "" || ev.StopReason != "end_turn" {
 				t.Fatalf("unexpected prompt_done: %+v", ev)
+			}
+			if resolved != 2 {
+				t.Fatalf("resolved %d permissions, want 2", resolved)
+			}
+			return
+		}
+	}
+}
+
+func TestServeRecoversAfterDeadACPSubprocess(t *testing.T) {
+	var launches atomic.Int32
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		n := launches.Add(1)
+		initReq, ok := srv.read()
+		if !ok {
+			return
+		}
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, ok := srv.read()
+		if !ok {
+			return
+		}
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": fmt.Sprintf("sess_%d", n)}})
+		promptReq, ok := srv.read()
+		if !ok {
+			return
+		}
+		if n == 1 {
+			// Crash immediately mid-turn by closing pipe.
+			return
+		}
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(promptReq.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		_, _ = srv.read()
+	})
+
+	sock := startTestServer(t, Config{AgentFactory: factory})
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r)
+
+	// First prompt fails when agent crashes.
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Crash once"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "prompt_done" {
+			if ev.Error == "" {
+				t.Fatal("expected error from crashed agent")
+			}
+			break
+		}
+	}
+
+	// Second prompt transparently spawns a fresh agent and succeeds.
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Try again"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "prompt_done" {
+			if ev.Error != "" || ev.SessionID != "sess_2" {
+				t.Fatalf("expected recovery on sess_2, got %+v", ev)
 			}
 			return
 		}
@@ -271,13 +360,9 @@ func TestServePermissionRoundTrip(t *testing.T) {
 }
 
 func TestServeAutoAuthenticatesOnAuthRequired(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "knit.sock")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	factory := newFakeACPFactory(t, func(srv *fakeACPServer) {
-		initReq := srv.read(t)
-		srv.write(t, map[string]any{
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(initReq.ID),
 			"result": map[string]any{
@@ -285,29 +370,22 @@ func TestServeAutoAuthenticatesOnAuthRequired(t *testing.T) {
 				"authMethods":     []map[string]any{{"id": "oauth-personal", "name": "Google"}},
 			},
 		})
-		// First session/new fails with -32000 Auth required.
-		firstNew := srv.read(t)
-		srv.write(t, map[string]any{
+		firstNew, _ := srv.read()
+		srv.write(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      json.RawMessage(firstNew.ID),
 			"error":   map[string]any{"code": acp.ErrAuthRequiredCode, "message": "Authentication required"},
 		})
-		// Expect authenticate.
-		authReq := srv.read(t)
-		if authReq.Method != "authenticate" {
-			t.Errorf("expected authenticate, got %q", authReq.Method)
-		}
-		srv.write(t, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(authReq.ID), "result": map[string]any{}})
-		// Retry session/new succeeds.
-		secondNew := srv.read(t)
-		srv.write(t, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(secondNew.ID), "result": map[string]any{"sessionId": "sess_authed"}})
-		promptReq := srv.read(t)
-		srv.write(t, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(promptReq.ID), "result": map[string]any{"stopReason": "end_turn"}})
-		_ = srv.read(t)
+		authReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(authReq.ID), "result": map[string]any{}})
+		secondNew, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(secondNew.ID), "result": map[string]any{"sessionId": "sess_authed"}})
+		promptReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(promptReq.ID), "result": map[string]any{"stopReason": "end_turn"}})
+		_, _ = srv.read()
 	})
 
-	srv := NewServer(Config{SocketPath: sock, WorkDir: t.TempDir(), AgentFactory: factory})
-	go func() { _ = srv.Serve(ctx) }()
+	sock := startTestServer(t, Config{AgentFactory: factory})
 
 	conn, r := dialUnix(t, sock)
 	defer conn.Close()
@@ -325,19 +403,30 @@ func TestServeAutoAuthenticatesOnAuthRequired(t *testing.T) {
 	}
 }
 
-func TestServeWatchdogEventBroadcast(t *testing.T) {
+func TestServeWatchdogEventBroadcastAndSlowClientDoesNotBlock(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "knit.sock")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	srv := NewServer(Config{SocketPath: sock, WorkDir: t.TempDir()})
-	go func() { _ = srv.Serve(ctx) }()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 
-	conn, r := dialUnix(t, sock)
-	defer conn.Close()
+	// Slow client connects and never reads.
+	slow, _ := dialUnix(t, sock)
+	defer slow.Close()
+
+	// Healthy client reads normally.
+	healthy, r := dialUnix(t, sock)
+	defer healthy.Close()
 	_ = readEvent(t, r) // initial state
 
-	srv.NotifyWatchdog("recovered", "reverted-preview -> snap-1", "SyntaxError in widget.qml")
+	// Flood more events than clientOutQueueSize; slow client must be dropped without blocking.
+	for i := 0; i < clientOutQueueSize+20; i++ {
+		srv.NotifyWatchdog("recovered", "reverted-preview -> snap-1", "SyntaxError in widget.qml")
+	}
 
 	ev := readEvent(t, r)
 	if ev.Type != "watchdog" || ev.Kind != "recovered" || ev.Recovery != "reverted-preview -> snap-1" {

@@ -72,9 +72,11 @@ type Client struct {
 
 	writeMu   sync.Mutex
 	pendingMu sync.Mutex
+	closed    bool
 	pending   map[int64]chan rpcResult
 	nextID    atomic.Int64
 
+	reqWG     sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
 	readErr   error
@@ -108,6 +110,11 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	return c, nil
 }
 
+// Done returns a channel that is closed when the underlying transport reader exits.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
+
 // Initialize negotiates ACP protocol capabilities with the agent.
 func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	params := InitializeParams{
@@ -138,6 +145,9 @@ func (c *Client) NewSession(ctx context.Context, params NewSessionParams) (*NewS
 	var res NewSessionResult
 	if err := c.call(ctx, "session/new", params, &res); err != nil {
 		return nil, err
+	}
+	if res.SessionID == "" {
+		return nil, errors.New("acp session/new returned empty sessionId")
 	}
 	return &res, nil
 }
@@ -177,13 +187,14 @@ func (c *Client) Cancel(_ context.Context, sessionID string) error {
 	})
 }
 
-// Close shuts down the transport and unblocks any waiting RPC callers.
+// Close shuts down the transport, unblocks waiting callers, and waits for handler goroutines.
 func (c *Client) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		c.cancel()
 		err = c.transport.Close()
 		<-c.done
+		c.reqWG.Wait()
 	})
 	return err
 }
@@ -193,14 +204,12 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	ch := make(chan rpcResult, 1)
 
 	c.pendingMu.Lock()
-	select {
-	case <-c.done:
+	if c.closed {
 		c.pendingMu.Unlock()
 		return errors.New("acp client closed")
-	default:
-		c.pending[id] = ch
-		c.pendingMu.Unlock()
 	}
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
 
 	req := rpcOutgoingRequest{
 		JSONRPC: "2.0",
@@ -227,6 +236,21 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 			}
 		}
 		return nil
+	case <-c.done:
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				return res.err
+			}
+			if out != nil && len(res.raw) > 0 {
+				if err := json.Unmarshal(res.raw, out); err != nil {
+					return fmt.Errorf("decode %s result: %w", method, err)
+				}
+			}
+			return nil
+		default:
+			return errors.New("acp client closed")
+		}
 	}
 }
 
@@ -250,8 +274,7 @@ func (c *Client) writeJSON(v any) error {
 }
 
 func (c *Client) readLoop() {
-	defer close(c.done)
-	defer c.failAllPending()
+	defer c.shutdownPending()
 
 	reader := bufio.NewReaderSize(c.transport, 64*1024)
 	for {
@@ -284,7 +307,11 @@ func (c *Client) handleLine(line []byte) {
 		c.handleNotification(msg)
 	case msg.Method != "" && hasID:
 		// Dispatch server-initiated requests concurrently so user approval never blocks reading.
-		go c.handleServerRequest(msg)
+		c.reqWG.Add(1)
+		go func() {
+			defer c.reqWG.Done()
+			c.handleServerRequest(msg)
+		}()
 	}
 }
 
@@ -372,15 +399,17 @@ func (c *Client) handleServerRequest(msg rpcEnvelope) {
 	})
 }
 
-func (c *Client) failAllPending() {
+func (c *Client) shutdownPending() {
 	err := c.readErr
 	if err == nil {
 		err = io.EOF
 	}
 	c.pendingMu.Lock()
+	c.closed = true
 	for id, ch := range c.pending {
 		ch <- rpcResult{err: fmt.Errorf("acp transport closed: %w", err)}
 		delete(c.pending, id)
 	}
+	close(c.done)
 	c.pendingMu.Unlock()
 }

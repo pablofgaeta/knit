@@ -286,6 +286,7 @@ s.settimeout(12.0)
 s.connect(sock_path)
 f = s.makefile("rwb", buffering=0)
 deadline = time.time() + 12.0
+found_recovered = False
 with open(out_path, "w", encoding="utf-8") as out:
     while time.time() < deadline:
         line = f.readline()
@@ -295,7 +296,9 @@ with open(out_path, "w", encoding="utf-8") as out:
         out.flush()
         ev = json.loads(line.decode("utf-8"))
         if ev.get("type") == "watchdog" and ev.get("kind") == "recovered":
+            found_recovered = True
             break
+sys.exit(0 if found_recovered else 1)
 PY
 WATCH_PID=$!
 
@@ -313,8 +316,21 @@ done
   fail "watchdog did not recover qs into healthy state"
 }
 
-wait "$WATCH_PID" || true
+if ! wait "$WATCH_PID"; then
+  WATCH_PID=""
+  cat "$S2/supervisor.log" >&2
+  fail "watchdog event subscriber failed or timed out"
+fi
 WATCH_PID=""
+python3 - "$S2/watchdog-events.jsonl" <<'PY' || fail "missing expected watchdog events"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    events = [json.loads(line) for line in fh if line.strip()]
+kinds = {e.get("kind") for e in events if e.get("type") == "watchdog"}
+if not {"crash_loop", "recovered"}.issubset(kinds):
+    sys.stderr.write(f"[smoke] missing watchdog kinds, got: {kinds}\n")
+    sys.exit(1)
+PY
 
 ACTIVE2="$(readlink -f "$S2/data/knit/active")"
 [[ "$ACTIVE2" == "$(readlink -f "$S2/data/knit/snapshots/$GOOD_SNAP")" ]] || fail "expected active -> snapshots/$GOOD_SNAP, got $ACTIVE2"
@@ -405,10 +421,10 @@ EOF
 EOF
 
   env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user preview >/dev/null
-  wait_for_ipc_state "d.get('previewing') is True" "live preview with broken widget"
+  wait_for_ipc_state "d.get('previewing') is True and d.get('userWidgets') == ['SmokeBadge', 'BrokenWidget'] and d.get('agentConnected') is True" "live preview with broken widget"
 
   env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user undo >/dev/null
-  wait_for_ipc_state "not d.get('previewing')" "live undo restored state"
+  wait_for_ipc_state "not d.get('previewing') and d.get('userWidgets') == [] and d.get('agentConnected') is True" "live undo restored state"
 
   kill -TERM "$SUP_PID"
   wait "$SUP_PID" || true

@@ -45,6 +45,8 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   printf '[smoke] %s\n' "$*"
@@ -146,7 +148,7 @@ while true; do sleep 0.2; done
 EOF
 chmod +x "$S1/bin/qs"
 
-env -u HYPRLAND_INSTANCE_SIGNATURE \
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S1/bin:$PATH" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
@@ -171,7 +173,8 @@ cat >"$S1/data/knit/draft/prefs.json" <<'EOF'
 {"schemaVersion": 1, "userWidgets": ["SmokeBadge"]}
 EOF
 
-env -u HYPRLAND_INSTANCE_SIGNATURE \
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+  PATH="$S1/bin:$PATH" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
   XDG_RUNTIME_DIR="$S1/run" \
@@ -195,7 +198,8 @@ cat >"$S1/data/knit/draft/widgets/SmokeBadge.qml" <<'EOF'
 import QtQuick
 Text { text: "smoke-kept" }
 EOF
-env -u HYPRLAND_INSTANCE_SIGNATURE \
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+  PATH="$S1/bin:$PATH" \
   XDG_DATA_HOME="$S1/data" \
   XDG_STATE_HOME="$S1/state" \
   XDG_RUNTIME_DIR="$S1/run" \
@@ -219,29 +223,8 @@ S2="$TMP_ROOT/suite2"
 mkdir -p "$S2/data" "$S2/state" "$S2/run" "$S2/bin"
 chmod 700 "$S2/run"
 
-# Seed snap-0000 and snap-0001, then create a crashing draft preview.
-env -u HYPRLAND_INSTANCE_SIGNATURE \
-  XDG_DATA_HOME="$S2/data" \
-  XDG_STATE_HOME="$S2/state" \
-  XDG_RUNTIME_DIR="$S2/run" \
-  "$KNIT" user init >/dev/null
-
-printf 'good\n' >"$S2/data/knit/draft/good.txt"
-GOOD_SNAP="$(env -u HYPRLAND_INSTANCE_SIGNATURE \
-  XDG_DATA_HOME="$S2/data" \
-  XDG_STATE_HOME="$S2/state" \
-  XDG_RUNTIME_DIR="$S2/run" \
-  "$KNIT" user keep "good baseline")"
-
-touch "$S2/data/knit/draft/CRASH_TRIGGER"
-env -u HYPRLAND_INSTANCE_SIGNATURE \
-  XDG_DATA_HOME="$S2/data" \
-  XDG_STATE_HOME="$S2/state" \
-  XDG_RUNTIME_DIR="$S2/run" \
-  "$KNIT" user preview >/dev/null
-
 # Fake `qs` crashes whenever active/CRASH_TRIGGER exists; once watchdog reverts
-# active -> snapshots/snap-0001, it marks HEALTHY and stays alive.
+# active -> snapshots/$GOOD_SNAP, it marks HEALTHY and stays alive.
 cat >"$S2/bin/qs" <<'EOF'
 #!/usr/bin/env bash
 for a in "$@"; do
@@ -257,7 +240,31 @@ while true; do sleep 0.2; done
 EOF
 chmod +x "$S2/bin/qs"
 
-env -u HYPRLAND_INSTANCE_SIGNATURE \
+# Seed initial snapshot and good baseline, then create a crashing draft preview.
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+  PATH="$S2/bin:$PATH" \
+  XDG_DATA_HOME="$S2/data" \
+  XDG_STATE_HOME="$S2/state" \
+  XDG_RUNTIME_DIR="$S2/run" \
+  "$KNIT" user init >/dev/null
+
+printf 'good\n' >"$S2/data/knit/draft/good.txt"
+GOOD_SNAP="$(env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+  PATH="$S2/bin:$PATH" \
+  XDG_DATA_HOME="$S2/data" \
+  XDG_STATE_HOME="$S2/state" \
+  XDG_RUNTIME_DIR="$S2/run" \
+  "$KNIT" user keep "good baseline")"
+
+touch "$S2/data/knit/draft/CRASH_TRIGGER"
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+  PATH="$S2/bin:$PATH" \
+  XDG_DATA_HOME="$S2/data" \
+  XDG_STATE_HOME="$S2/state" \
+  XDG_RUNTIME_DIR="$S2/run" \
+  "$KNIT" user preview >/dev/null
+
+env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
   PATH="$S2/bin:$PATH" \
   XDG_DATA_HOME="$S2/data" \
   XDG_STATE_HOME="$S2/state" \
@@ -338,7 +345,17 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
   mkdir -p "$S3/data" "$S3/state" "$S3/run"
   chmod 700 "$S3/run"
 
-  XDG_DATA_HOME="$S3/data" \
+  # Bridge the host Wayland display socket (and Hyprland runtime dir if present)
+  # into the isolated runtime directory so real `qs` can connect cleanly.
+  if [[ "$WAYLAND_DISPLAY" != /* && -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+    ln -s "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$S3/run/$WAYLAND_DISPLAY"
+  fi
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR/hypr" ]]; then
+    ln -s "$XDG_RUNTIME_DIR/hypr" "$S3/run/hypr"
+  fi
+
+  env -u QUICKSHELL_CONFIG \
+    XDG_DATA_HOME="$S3/data" \
     XDG_STATE_HOME="$S3/state" \
     XDG_RUNTIME_DIR="$S3/run" \
     "$KNIT" run "$REPO_ROOT/shell" >"$S3/live.log" 2>&1 &
@@ -346,19 +363,27 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
 
   SOCK3="$S3/run/knit/knit.sock"
   wait_for_socket "$SOCK3"
-  sleep 1.5
 
-  # Verify real qs IPC responds.
-  IPC_STATE="$(XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc getState)"
-  assert_json "$IPC_STATE" "not d.get('previewing')" "live qs IPC getState"
+  # Poll until real qs IPC responds.
+  IPC_STATE=""
+  for _ in $(seq 1 50); do
+    if IPC_STATE="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state 2>/dev/null)"; then
+      break
+    fi
+    sleep 0.1
+  done
+  [[ -n "$IPC_STATE" ]] || {
+    cat "$S3/live.log" >&2
+    fail "timed out waiting for live qs IPC state"
+  }
+  assert_json "$IPC_STATE" "not d.get('previewing') and d.get('agentConnected') is True" "live qs IPC state"
 
   # Preview a valid user widget AND a deliberately broken user widget to confirm
   # error-isolated UserWidgetSlot keeps the shell alive.
   mkdir -p "$S3/data/knit/draft/widgets"
   cat >"$S3/data/knit/draft/widgets/SmokeBadge.qml" <<'EOF'
 import QtQuick
-import "../../theme"
-Text { text: "SMOKE"; color: Theme.accent; font.pixelSize: Theme.textXs }
+Text { text: "SMOKE"; color: "#DFC19E"; font.pixelSize: 11 }
 EOF
   cat >"$S3/data/knit/draft/widgets/BrokenWidget.qml" <<'EOF'
 import QtQuick
@@ -368,15 +393,15 @@ EOF
 {"schemaVersion": 1, "userWidgets": ["SmokeBadge", "BrokenWidget"]}
 EOF
 
-  XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user preview >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user preview >/dev/null
   sleep 1.0
 
-  IPC_PREVIEW="$(XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc getState)"
+  IPC_PREVIEW="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state)"
   assert_json "$IPC_PREVIEW" "d.get('previewing') is True" "live qs survived preview with broken widget"
 
-  XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user undo >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user undo >/dev/null
   sleep 0.5
-  IPC_UNDONE="$(XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc getState)"
+  IPC_UNDONE="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state)"
   assert_json "$IPC_UNDONE" "not d.get('previewing')" "live qs undo restored state"
 
   kill -TERM "$SUP_PID"

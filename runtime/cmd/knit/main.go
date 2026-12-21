@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/daemon"
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 	"github.com/pablofgaeta/knit/runtime/internal/inspect"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
@@ -54,6 +58,8 @@ func run(args []string) error {
 		return runDev(layout, args[1:])
 	case "run":
 		return runSupervisor(ctx, layout, runner, args[1:])
+	case "ask":
+		return runAsk(ctx, layout, args[1:])
 	case "user":
 		return runUser(ctx, layout, runner, args[1:])
 	default:
@@ -225,6 +231,22 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	srv := daemon.NewServer(daemon.Config{
+		SocketPath: layout.SocketFile(),
+		WorkDir:    layout.DraftDir(),
+		AuthMethod: os.Getenv("KNIT_AGENT_AUTH_METHOD"),
+		Overlay:    store,
+		OnOverlayChanged: func(c context.Context) {
+			reloadLiveDesktop(c, layout, runner)
+		},
+	})
+	daemonCtx, cancelDaemon := context.WithCancel(sigCtx)
+	defer cancelDaemon()
+	daemonDone := make(chan error, 1)
+	go func() {
+		daemonDone <- srv.Serve(daemonCtx)
+	}()
+
 	sup := watchdog.Supervisor{
 		ShellDir: shellDir,
 		Stdout:   os.Stdout,
@@ -242,15 +264,221 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 			switch ev.Kind {
 			case watchdog.EventCrashLoop:
 				fmt.Fprintf(os.Stderr, "knit: crash loop detected, attempting automatic recovery\n")
+				srv.NotifyWatchdog(string(ev.Kind), "", ev.StderrTail)
 			case watchdog.EventRecovered:
 				fmt.Fprintf(os.Stderr, "knit: recovered overlay (%s); restarting shell\n", ev.Recovery)
+				srv.NotifyWatchdog(string(ev.Kind), ev.Recovery, ev.StderrTail)
 			case watchdog.EventRecoveryError:
 				fmt.Fprintf(os.Stderr, "knit: automatic recovery failed: %v\n", ev.Err)
+				srv.NotifyWatchdog(string(ev.Kind), ev.Err.Error(), ev.StderrTail)
 			}
 		},
 	}
 
-	return sup.Run(sigCtx)
+	err := sup.Run(sigCtx)
+	cancelDaemon()
+	<-daemonDone
+	return err
+}
+
+func runAsk(ctx context.Context, layout paths.Layout, args []string) error {
+	var images []string
+	var promptParts []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--image" {
+			if i+1 >= len(args) {
+				return errors.New("--image requires a file path")
+			}
+			i++
+			images = append(images, args[i])
+			continue
+		}
+		promptParts = append(promptParts, args[i])
+	}
+	promptText := strings.TrimSpace(strings.Join(promptParts, " "))
+	if promptText == "" && len(images) == 0 {
+		return errors.New("usage: knit ask [--image <path>]... <prompt>")
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Prefer the persistent daemon socket hosted by `knit run` when available.
+	if conn, err := net.Dial("unix", layout.SocketFile()); err == nil {
+		defer conn.Close()
+		return askViaDaemon(sigCtx, conn, promptText, images)
+	}
+
+	return askDirectACP(sigCtx, layout, promptText, images)
+}
+
+func askViaDaemon(ctx context.Context, conn net.Conn, text string, images []string) error {
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
+
+	cmdBytes, err := json.Marshal(daemon.Command{
+		Type:   "prompt",
+		Text:   text,
+		Images: images,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(append(cmdBytes, '\n')); err != nil {
+		return err
+	}
+
+	stdin := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReaderSize(conn, 64*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(strings.TrimSpace(string(line))) > 0 {
+			var ev daemon.Event
+			if uErr := json.Unmarshal(line, &ev); uErr == nil {
+				switch ev.Type {
+				case "update":
+					printSessionUpdate(ev.Update)
+				case "permission_request":
+					optID, cancelled := promptTerminalPermission(stdin, ev.ToolCall, ev.Options)
+					respBytes, _ := json.Marshal(daemon.Command{
+						Type:      "permission",
+						RequestID: ev.RequestID,
+						OptionID:  optID,
+						Cancelled: cancelled,
+					})
+					_, _ = conn.Write(append(respBytes, '\n'))
+				case "prompt_done":
+					fmt.Println()
+					if ev.Error != "" {
+						return errors.New(ev.Error)
+					}
+					return nil
+				case "error":
+					return errors.New(ev.Error)
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func askDirectACP(ctx context.Context, layout paths.Layout, text string, images []string) error {
+	workDir := layout.DraftDir()
+	if _, err := os.Stat(workDir); err != nil {
+		workDir, _ = os.Getwd()
+	}
+
+	blocks := make([]acp.ContentBlock, 0, 1+len(images))
+	if text != "" {
+		blocks = append(blocks, acp.TextBlock(text))
+	}
+	for _, img := range images {
+		blk, err := acp.ImageFileBlock(img)
+		if err != nil {
+			return err
+		}
+		blocks = append(blocks, blk)
+	}
+
+	tr, err := acp.StartStdio(acp.DefaultCommand(), workDir, os.Stderr)
+	if err != nil {
+		return err
+	}
+
+	stdin := bufio.NewReader(os.Stdin)
+	client, err := acp.NewClient(acp.ClientOptions{
+		Transport: tr,
+		OnUpdate: func(u acp.SessionUpdate) {
+			printSessionUpdate(&u)
+		},
+		OnPermission: func(_ context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
+			optID, cancelled := promptTerminalPermission(stdin, &req.ToolCall, req.Options)
+			if cancelled || optID == "" {
+				return acp.CancelPermission(), nil
+			}
+			return acp.SelectPermission(optID), nil
+		},
+	})
+	if err != nil {
+		_ = tr.Close()
+		return err
+	}
+	defer client.Close()
+
+	initRes, err := client.Initialize(ctx)
+	if err != nil {
+		return err
+	}
+
+	sess, err := client.NewSession(ctx, acp.NewSessionParams{CWD: workDir})
+	if err != nil {
+		var rpcErr *acp.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == acp.ErrAuthRequiredCode && len(initRes.AuthMethods) > 0 {
+			methodID := os.Getenv("KNIT_AGENT_AUTH_METHOD")
+			if methodID == "" {
+				methodID = initRes.AuthMethods[0].ID
+			}
+			if authErr := client.Authenticate(ctx, methodID); authErr != nil {
+				return fmt.Errorf("authenticate (%s): %w", methodID, authErr)
+			}
+			sess, err = client.NewSession(ctx, acp.NewSessionParams{CWD: workDir})
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	_, err = client.Prompt(ctx, acp.PromptParams{
+		SessionID: sess.SessionID,
+		Prompt:    blocks,
+	})
+	fmt.Println()
+	return err
+}
+
+func printSessionUpdate(u *acp.SessionUpdate) {
+	if u == nil {
+		return
+	}
+	switch u.Kind {
+	case "agent_message_chunk":
+		if u.Content != nil && u.Content.Text != "" {
+			fmt.Print(u.Content.Text)
+		}
+	case "tool_call":
+		if u.Title != "" {
+			fmt.Fprintf(os.Stderr, "\n[tool] %s\n", u.Title)
+		}
+	}
+}
+
+func promptTerminalPermission(stdin *bufio.Reader, tc *acp.PermissionToolCall, options []acp.PermissionOption) (string, bool) {
+	title := "tool call"
+	if tc != nil && tc.Title != "" {
+		title = tc.Title
+	}
+	fmt.Fprintf(os.Stderr, "\nknit: permission requested for %s\n", title)
+	for i, opt := range options {
+		fmt.Fprintf(os.Stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.OptionID)
+	}
+	fmt.Fprintf(os.Stderr, "Choose option number (or Enter to cancel): ")
+	line, err := stdin.ReadString('\n')
+	if err != nil {
+		return "", true
+	}
+	choice := strings.TrimSpace(line)
+	if choice == "" {
+		return "", true
+	}
+	var idx int
+	if _, err := fmt.Sscanf(choice, "%d", &idx); err == nil && idx >= 1 && idx <= len(options) {
+		return options[idx-1].OptionID, false
+	}
+	return "", true
 }
 
 func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
@@ -379,6 +607,7 @@ Usage:
   knit theme <light|dark> [wallpaper-path]
   knit dev [shell-dir]
   knit run [shell-dir]
+  knit ask [--image <path>]... <prompt>
   knit user <init|status|preview|keep [message]|undo>
   knit version
 `)

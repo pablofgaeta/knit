@@ -9,13 +9,18 @@ Singleton {
 
     readonly property string homeDir: Quickshell.env("HOME") || ""
     readonly property string dataHome: Quickshell.env("XDG_DATA_HOME") || (homeDir + "/.local/share")
+    readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
     readonly property string userActiveDir: dataHome + "/knit/active"
+    readonly property string stateFilePath: stateHome + "/knit/state.json"
+    readonly property string overlayStatusPath: stateHome + "/knit/overlay.json"
+    readonly property string overlayPrefsPath: userActiveDir + "/prefs.json"
     readonly property string defaultLightWallpaper: Quickshell.env("KNIT_LIGHT_WALLPAPER") || ""
     readonly property string defaultDarkWallpaper: Quickshell.env("KNIT_DARK_WALLPAPER") || ""
 
+    // Mutable runtime state (quick polarity & wallpaper toggles, outside snapshot history).
     FileView {
-        id: prefsFile
-        path: Quickshell.statePath("prefs.json")
+        id: stateFile
+        path: root.stateFilePath
         watchChanges: true
         onFileChanged: reload()
         onLoaded: root.syncSystemTheme()
@@ -23,12 +28,40 @@ Singleton {
         onAdapterUpdated: writeAdapter()
 
         JsonAdapter {
-            id: prefs
+            id: state
             property int schemaVersion: 1
             property string colorScheme: "dark"
             property string lightWallpaper: ""
             property string darkWallpaper: ""
+        }
+    }
+
+    // Read-only structural overlay preferences from ~/.local/share/knit/active/prefs.json.
+    FileView {
+        id: overlayPrefsFile
+        path: root.overlayPrefsPath
+        watchChanges: true
+        onFileChanged: reload()
+
+        JsonAdapter {
+            id: overlayPrefs
+            property int schemaVersion: 1
             property var userWidgets: []
+        }
+    }
+
+    // Read-only overlay lifecycle status written atomically by `knit` (preview/recovery state).
+    FileView {
+        id: overlayStatusFile
+        path: root.overlayStatusPath
+        watchChanges: true
+        onFileChanged: reload()
+
+        JsonAdapter {
+            id: overlayStatus
+            property bool previewing: false
+            property string activeSnapshot: ""
+            property string lastRecovery: ""
         }
     }
 
@@ -36,13 +69,16 @@ Singleton {
         id: themeSync
     }
 
-    readonly property int schemaVersion: prefs.schemaVersion
+    readonly property int schemaVersion: state.schemaVersion
     // Universal OS polarity: "light" | "dark"
-    readonly property string colorScheme: prefs.colorScheme
-    readonly property var userWidgets: prefs.userWidgets ?? []
+    readonly property string colorScheme: state.colorScheme
+    readonly property var userWidgets: overlayPrefs.userWidgets ?? []
+    readonly property bool previewing: overlayStatus.previewing
+    readonly property string activeSnapshot: overlayStatus.activeSnapshot
+    readonly property string lastRecovery: overlayStatus.lastRecovery
 
-    readonly property string lightWallpaper: prefs.lightWallpaper || defaultLightWallpaper
-    readonly property string darkWallpaper: prefs.darkWallpaper || defaultDarkWallpaper
+    readonly property string lightWallpaper: state.lightWallpaper || defaultLightWallpaper
+    readonly property string darkWallpaper: state.darkWallpaper || defaultDarkWallpaper
     readonly property string activeWallpaper: isLight ? lightWallpaper : darkWallpaper
 
     readonly property bool isLight: colorScheme === "light"
@@ -133,7 +169,7 @@ Singleton {
     function setColorScheme(scheme: string): bool {
         if (scheme !== "light" && scheme !== "dark")
             return false;
-        prefs.colorScheme = scheme;
+        state.colorScheme = scheme;
         syncSystemTheme();
         return true;
     }
@@ -144,9 +180,9 @@ Singleton {
 
     function setWallpaper(scheme: string, path: string): bool {
         if (scheme === "light")
-            prefs.lightWallpaper = path;
+            state.lightWallpaper = path;
         else if (scheme === "dark")
-            prefs.darkWallpaper = path;
+            state.darkWallpaper = path;
         else
             return false;
         if (scheme === colorScheme)

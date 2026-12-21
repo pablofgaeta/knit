@@ -62,7 +62,7 @@ in {
         X-Restart-Triggers = ["${shellSource}"];
       };
       Service = {
-        ExecStart = "${pkgs.quickshell}/bin/qs";
+        ExecStart = "${cfg.package}/bin/knit run";
         Environment =
           lib.optional (cfg.lightWallpaper != "") "KNIT_LIGHT_WALLPAPER=${cfg.lightWallpaper}"
           ++ lib.optional (cfg.darkWallpaper != "") "KNIT_DARK_WALLPAPER=${cfg.darkWallpaper}";

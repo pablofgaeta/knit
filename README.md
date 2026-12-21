@@ -32,8 +32,9 @@ nix develop
 ## CLI
 
 - `knit dev [shell-dir]` pauses the running shell service and launches hot-reloading `qs` against a local directory.
+- `knit run [shell-dir]` supervises `qs` with crash-loop detection and automatic overlay recovery.
 - `knit theme <light|dark> [wallpaper]` syncs the desktop portal color scheme, wallpaper, and window borders.
-- `knit user init | status | keep [message] | undo` manages the personal draft and atomic active snapshots.
+- `knit user init | status | preview | keep [message] | undo` manages the personal draft, live preview, and atomic active snapshots.
 - `knit inspect state | ipc <method> | shot [output.png] [--bar | --region]` inspects live desktop state and captures screenshots.
 
 ## Docs

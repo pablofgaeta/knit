@@ -1,0 +1,324 @@
+package watchdog
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultCrashThreshold  = 3
+	defaultCrashWindow     = 10 * time.Second
+	defaultRestartBackoff  = 500 * time.Millisecond
+	defaultMaxBackoff      = 5 * time.Second
+	defaultShutdownTimeout = 3 * time.Second
+	stderrTailLimit        = 4096
+)
+
+// Process represents a running supervised child process.
+type Process interface {
+	Wait() error
+	Terminate() error
+	Kill() error
+}
+
+// LaunchConfig configures a supervised shell invocation.
+type LaunchConfig struct {
+	ShellDir string
+	Stdout   io.Writer
+	Stderr   io.Writer
+}
+
+// Launcher starts a child process.
+type Launcher interface {
+	Start(ctx context.Context, cfg LaunchConfig) (Process, error)
+}
+
+// EventKind classifies supervisor lifecycle transitions.
+type EventKind string
+
+const (
+	EventStarted       EventKind = "started"
+	EventExited        EventKind = "exited"
+	EventCrashLoop     EventKind = "crash_loop"
+	EventRecovered     EventKind = "recovered"
+	EventRecoveryError EventKind = "recovery_error"
+)
+
+// Event describes a supervisor lifecycle transition for logging or daemon subscribers.
+type Event struct {
+	Kind       EventKind
+	Timestamp  time.Time
+	Err        error
+	StderrTail string
+	Recovery   string
+}
+
+// Supervisor runs Quickshell, detects crash loops, and invokes automatic recovery.
+type Supervisor struct {
+	Launcher        Launcher
+	ShellDir        string
+	CrashThreshold  int
+	CrashWindow     time.Duration
+	RestartBackoff  time.Duration
+	MaxBackoff      time.Duration
+	ShutdownTimeout time.Duration
+	Stdout          io.Writer
+	Stderr          io.Writer
+	Now             func() time.Time
+	Sleep           func(context.Context, time.Duration) error
+	Recover         func(ctx context.Context, stderrTail string) (string, error)
+	OnEvent         func(Event)
+}
+
+// Run supervises the child process until it exits cleanly, ctx is cancelled, or an unrecoverable crash loop occurs.
+func (s *Supervisor) Run(ctx context.Context) error {
+	launcher := s.Launcher
+	if launcher == nil {
+		launcher = OSLauncher{}
+	}
+	threshold := s.CrashThreshold
+	if threshold <= 0 {
+		threshold = defaultCrashThreshold
+	}
+	window := s.CrashWindow
+	if window <= 0 {
+		window = defaultCrashWindow
+	}
+	baseBackoff := s.RestartBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultRestartBackoff
+	}
+	maxBackoff := s.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	shutdownTimeout := s.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
+	}
+
+	backoff := baseBackoff
+	var crashes []time.Time
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		tail := newTailBuffer(stderrTailLimit)
+		stderr := io.Writer(tail)
+		if s.Stderr != nil {
+			stderr = io.MultiWriter(s.Stderr, tail)
+		}
+
+		proc, err := launcher.Start(ctx, LaunchConfig{
+			ShellDir: s.ShellDir,
+			Stdout:   s.Stdout,
+			Stderr:   stderr,
+		})
+		if err != nil {
+			return fmt.Errorf("start shell: %w", err)
+		}
+		s.emit(Event{Kind: EventStarted, Timestamp: s.now()})
+
+		waitCh := make(chan error, 1)
+		go func() {
+			waitCh <- proc.Wait()
+		}()
+
+		select {
+		case <-ctx.Done():
+			_ = proc.Terminate()
+			select {
+			case <-waitCh:
+			case <-time.After(shutdownTimeout):
+				_ = proc.Kill()
+				<-waitCh
+			}
+			return nil
+
+		case err := <-waitCh:
+			now := s.now()
+			stderrTail := tail.String()
+			s.emit(Event{
+				Kind:       EventExited,
+				Timestamp:  now,
+				Err:        err,
+				StderrTail: stderrTail,
+			})
+
+			if err == nil {
+				return nil
+			}
+
+			crashes = append(pruneCrashes(crashes, now, window), now)
+			if len(crashes) >= threshold {
+				s.emit(Event{
+					Kind:       EventCrashLoop,
+					Timestamp:  now,
+					Err:        err,
+					StderrTail: stderrTail,
+				})
+				crashes = nil
+
+				if s.Recover == nil {
+					return fmt.Errorf("crash loop detected (%d crashes within %s): %w", threshold, window, err)
+				}
+
+				desc, recErr := s.Recover(ctx, stderrTail)
+				if recErr != nil {
+					s.emit(Event{
+						Kind:       EventRecoveryError,
+						Timestamp:  s.now(),
+						Err:        recErr,
+						StderrTail: stderrTail,
+					})
+					return fmt.Errorf("crash loop recovery failed: %w", recErr)
+				}
+
+				s.emit(Event{
+					Kind:       EventRecovered,
+					Timestamp:  s.now(),
+					StderrTail: stderrTail,
+					Recovery:   desc,
+				})
+				backoff = baseBackoff
+				continue
+			}
+
+			if err := s.sleep(ctx, backoff); err != nil {
+				return nil
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+func (s *Supervisor) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Supervisor) sleep(ctx context.Context, d time.Duration) error {
+	if s.Sleep != nil {
+		return s.Sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Supervisor) emit(ev Event) {
+	if s.OnEvent != nil {
+		s.OnEvent(ev)
+	}
+}
+
+func pruneCrashes(crashes []time.Time, now time.Time, window time.Duration) []time.Time {
+	kept := crashes[:0]
+	for _, ts := range crashes {
+		if now.Sub(ts) <= window {
+			kept = append(kept, ts)
+		}
+	}
+	return kept
+}
+
+// OSLauncher starts the host `qs` binary.
+type OSLauncher struct{}
+
+func (OSLauncher) Start(_ context.Context, cfg LaunchConfig) (Process, error) {
+	var args []string
+	if cfg.ShellDir != "" {
+		args = []string{"-p", cfg.ShellDir}
+	}
+	cmd := exec.Command("qs", args...)
+	cmd.Stdout = cfg.Stdout
+	cmd.Stderr = cfg.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &osProcess{cmd: cmd}, nil
+}
+
+type osProcess struct {
+	cmd *exec.Cmd
+}
+
+func (p *osProcess) Wait() error {
+	return p.cmd.Wait()
+}
+
+func (p *osProcess) Terminate() error {
+	if p.cmd.Process == nil {
+		return nil
+	}
+	err := p.cmd.Process.Signal(syscall.SIGTERM)
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
+}
+
+func (p *osProcess) Kill() error {
+	if p.cmd.Process == nil {
+		return nil
+	}
+	err := p.cmd.Process.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
+}
+
+type tailBuffer struct {
+	mu    sync.Mutex
+	limit int
+	buf   bytes.Buffer
+}
+
+func newTailBuffer(limit int) *tailBuffer {
+	return &tailBuffer{limit: limit}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(p) >= t.limit {
+		t.buf.Reset()
+		t.buf.Write(p[len(p)-t.limit:])
+		return len(p), nil
+	}
+
+	overflow := t.buf.Len() + len(p) - t.limit
+	if overflow > 0 {
+		t.buf.Next(overflow)
+	}
+	t.buf.Write(p)
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(bytes.TrimSpace(t.buf.Bytes()))
+}

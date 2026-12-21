@@ -38,8 +38,11 @@ func Resolve() Layout {
 	}
 }
 
-func (l Layout) DraftDir() string     { return filepath.Join(l.DataDir, "draft") }
-func (l Layout) SnapshotsDir() string { return filepath.Join(l.DataDir, "snapshots") }
-func (l Layout) ActiveLink() string   { return filepath.Join(l.DataDir, "active") }
-func (l Layout) HistoryFile() string  { return filepath.Join(l.DataDir, "history.json") }
-func (l Layout) DevPathFile() string  { return filepath.Join(l.RuntimeDir, "knit-dev.path") }
+func (l Layout) DraftDir() string          { return filepath.Join(l.DataDir, "draft") }
+func (l Layout) SnapshotsDir() string      { return filepath.Join(l.DataDir, "snapshots") }
+func (l Layout) ActiveLink() string        { return filepath.Join(l.DataDir, "active") }
+func (l Layout) HistoryFile() string       { return filepath.Join(l.DataDir, "history.json") }
+func (l Layout) StateFile() string         { return filepath.Join(l.StateDir, "state.json") }
+func (l Layout) OverlayStatusFile() string { return filepath.Join(l.StateDir, "overlay.json") }
+func (l Layout) DevPathFile() string       { return filepath.Join(l.RuntimeDir, "knit-dev.path") }
+func (l Layout) SocketFile() string        { return filepath.Join(l.RuntimeDir, "knit.sock") }

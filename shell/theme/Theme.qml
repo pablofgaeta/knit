@@ -21,6 +21,7 @@ Singleton {
     FileView {
         id: stateFile
         path: root.stateFilePath
+        printErrors: false
         watchChanges: true
         onFileChanged: reload()
         onLoaded: root.syncSystemTheme()
@@ -40,20 +41,19 @@ Singleton {
     FileView {
         id: overlayPrefsFile
         path: root.overlayPrefsPath
+        preload: true
+        printErrors: false
         watchChanges: true
+        onLoaded: root._parseOverlayPrefs()
+        onLoadFailed: root._userWidgets = []
         onFileChanged: reload()
-
-        JsonAdapter {
-            id: overlayPrefs
-            property int schemaVersion: 1
-            property var userWidgets: []
-        }
     }
 
     // Read-only overlay lifecycle status written atomically by `knit` (preview/recovery state).
     FileView {
         id: overlayStatusFile
         path: root.overlayStatusPath
+        printErrors: false
         watchChanges: true
         onFileChanged: {
             root._hasDaemonOverlay = false;
@@ -72,6 +72,7 @@ Singleton {
         id: themeSync
     }
 
+    property var _userWidgets: []
     property bool _hasDaemonOverlay: false
     property bool _daemonPreviewing: false
     property string _daemonActiveSnapshot: ""
@@ -82,7 +83,7 @@ Singleton {
     readonly property int schemaVersion: state.schemaVersion
     // Universal OS polarity: "light" | "dark"
     readonly property string colorScheme: state.colorScheme
-    readonly property var userWidgets: Array.isArray(overlayPrefs.userWidgets) ? overlayPrefs.userWidgets : []
+    readonly property var userWidgets: root._userWidgets
     readonly property bool previewing: _hasDaemonOverlay ? _daemonPreviewing : overlayStatus.previewing
     readonly property string activeSnapshot: _hasDaemonOverlay ? _daemonActiveSnapshot : overlayStatus.activeSnapshot
     readonly property string lastRecovery: _hasDaemonOverlay ? _daemonLastRecovery : overlayStatus.lastRecovery
@@ -187,6 +188,25 @@ Singleton {
     readonly property int animFast: 130
     readonly property int animMedium: 220
     readonly property int animSlow: 300
+
+    function _parseOverlayPrefs(): void {
+        try {
+            const raw = overlayPrefsFile.text();
+            if (!raw || raw.trim().length === 0) {
+                root._userWidgets = [];
+                return;
+            }
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.userWidgets)) {
+                root._userWidgets = parsed.userWidgets.map(w => String(w));
+            } else {
+                root._userWidgets = [];
+            }
+        } catch (e) {
+            console.warn("knit: failed to parse overlay prefs.json:", e);
+            root._userWidgets = [];
+        }
+    }
 
     function syncOverlayState(isPreviewing: bool, snapshot: string, recovery: string): void {
         _hasDaemonOverlay = true;

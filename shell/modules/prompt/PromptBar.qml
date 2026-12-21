@@ -86,6 +86,19 @@ PanelWindow {
 
         Keys.onEscapePressed: ShellState.setPromptOpen(false)
 
+        Rectangle {
+            anchors.fill: parent
+            color: Theme.scrim
+            opacity: root.active ? 1.0 : 0.0
+
+            Behavior on opacity {
+                NumberAnimation {
+                    duration: Theme.animMedium
+                    easing.type: Easing.OutCubic
+                }
+            }
+        }
+
         MouseArea {
             anchors.fill: parent
             enabled: root.showing
@@ -95,15 +108,15 @@ PanelWindow {
         Surface {
             id: card
 
-            readonly property int topOffset: Math.round(parent.height * 0.14)
-            readonly property int maxCardHeight: Math.max(160, parent.height - topOffset - Theme.spaceLg)
+            readonly property int topOffset: Math.round(parent.height * 0.12)
+            readonly property int maxCardHeight: Math.max(180, parent.height - topOffset - Theme.spaceLg)
 
-            elevated: true
+            overlay: true
             surfaceRadius: Theme.radiusLg
-            border.color: dropArea.containsDrag ? Theme.accent : Theme.hairline
+            border.color: dropArea.containsDrag ? Theme.accent : Theme.surfaceOverlayBorder
 
-            width: Math.min(640, parent.width - Theme.spaceLg * 2)
-            height: Math.min(maxCardHeight, contentCol.implicitHeight + Theme.spaceMd * 2)
+            width: Math.min(680, parent.width - Theme.spaceLg * 2)
+            height: Math.min(maxCardHeight, contentCol.implicitHeight + Theme.spaceLg * 2)
 
             anchors {
                 horizontalCenter: parent.horizontalCenter
@@ -167,16 +180,16 @@ PanelWindow {
                     top: parent.top
                     left: parent.left
                     right: parent.right
-                    margins: Theme.spaceMd
+                    margins: Theme.spaceLg
                 }
-                spacing: Theme.spaceSm
+                spacing: Theme.spaceMd
 
                 // 1. Spotlight-sized input row
                 RowLayout {
                     id: inputRow
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 36
-                    spacing: Theme.spaceSm
+                    Layout.preferredHeight: 40
+                    spacing: Theme.spaceMd
 
                     Rectangle {
                         width: 7
@@ -245,12 +258,12 @@ PanelWindow {
                     }
 
                     Rectangle {
-                        implicitWidth: attachLabel.implicitWidth + 14
-                        implicitHeight: 26
+                        implicitWidth: attachLabel.implicitWidth + 16
+                        implicitHeight: 28
                         radius: Theme.radiusSm
-                        color: attachMouse.containsMouse ? Theme.surfaceHover : "transparent"
+                        color: attachMouse.containsMouse ? Theme.surfaceHover : Theme.surfaceOverlayInner
                         border.width: 1
-                        border.color: Theme.dividerColor
+                        border.color: Theme.surfaceOverlayBorder
 
                         Text {
                             id: attachLabel
@@ -272,10 +285,10 @@ PanelWindow {
 
                     Rectangle {
                         visible: Agent.busy
-                        implicitWidth: stopLabel.implicitWidth + 16
-                        implicitHeight: 26
+                        implicitWidth: stopLabel.implicitWidth + 18
+                        implicitHeight: 28
                         radius: Theme.radiusSm
-                        color: stopMouse.containsMouse ? Theme.surfaceActive : Theme.surfaceHover
+                        color: stopMouse.containsMouse ? Theme.surfaceActive : Theme.surfaceOverlayInner
                         border.width: 1
                         border.color: Theme.warning
 
@@ -299,13 +312,17 @@ PanelWindow {
                     }
 
                     Rectangle {
-                        visible: !Agent.busy && (promptInput.text.trim().length > 0 || Agent.attachments.length > 0)
-                        implicitWidth: sendLabel.implicitWidth + 16
-                        implicitHeight: 26
+                        readonly property bool canSend: promptInput.text.trim().length > 0 || Agent.attachments.length > 0
+                        visible: !Agent.busy
+                        implicitWidth: sendLabel.implicitWidth + 18
+                        implicitHeight: 28
                         radius: Theme.radiusSm
-                        color: sendMouse.containsMouse ? Theme.surfaceActive : Theme.accentSoft
-                        border.width: 1
-                        border.color: Theme.accent
+                        color: canSend
+                            ? Theme.accent
+                            : Theme.surfaceOverlayInner
+                        opacity: canSend ? (sendMouse.containsMouse ? 0.9 : 1.0) : 0.75
+                        border.width: canSend ? 0 : 1
+                        border.color: Theme.surfaceOverlayBorder
 
                         Text {
                             id: sendLabel
@@ -314,14 +331,15 @@ PanelWindow {
                             font.family: Theme.fontSans
                             font.pixelSize: Theme.textXs
                             font.weight: Font.Medium
-                            color: Theme.accent
+                            color: parent.canSend ? Theme.inkOnAccent : Theme.inkMuted
                         }
 
                         MouseArea {
                             id: sendMouse
                             anchors.fill: parent
+                            enabled: parent.canSend
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
+                            cursorShape: parent.canSend ? Qt.PointingHandCursor : Qt.ArrowCursor
                             onClicked: root.submitPrompt()
                         }
                     }
@@ -404,7 +422,7 @@ PanelWindow {
                     visible: Agent.pendingPermission !== null
                     implicitHeight: permCol.implicitHeight + Theme.spaceMd * 2
                     radius: Theme.radiusMd
-                    color: Theme.surfaceHover
+                    color: Theme.surfaceOverlayInner
                     border.width: 1
                     border.color: Theme.accent
 
@@ -533,19 +551,19 @@ PanelWindow {
                     id: messageList
                     property bool pinnedToBottom: true
 
-                    readonly property real chromeHeight: (Theme.spaceMd * 2)
+                    readonly property real chromeHeight: (Theme.spaceLg * 2)
                         + Math.max(inputRow.implicitHeight, inputRow.Layout.preferredHeight)
-                        + (attachmentsFlow.visible ? attachmentsFlow.implicitHeight + Theme.spaceSm : 0)
-                        + (permissionCard.visible ? permissionCard.implicitHeight + Theme.spaceSm : 0)
-                        + (errorBanner.visible ? errorBanner.implicitHeight + Theme.spaceSm : 0)
-                        + (footerRow.visible ? footerRow.implicitHeight + Theme.spaceSm * 2 + 1 : 0)
-                        + Theme.spaceSm * 2 + 1
+                        + (attachmentsFlow.visible ? attachmentsFlow.implicitHeight + contentCol.spacing : 0)
+                        + (permissionCard.visible ? permissionCard.implicitHeight + contentCol.spacing : 0)
+                        + (errorBanner.visible ? errorBanner.implicitHeight + contentCol.spacing : 0)
+                        + (footerRow.visible ? footerRow.implicitHeight + contentCol.spacing * 2 + 1 : 0)
+                        + contentCol.spacing * 2 + 1
 
                     Layout.fillWidth: true
                     Layout.preferredHeight: Math.min(contentHeight, Math.max(0, card.maxCardHeight - chromeHeight))
                     visible: Agent.messages.count > 0
                     clip: true
-                    spacing: Theme.spaceSm
+                    spacing: Theme.spaceMd
                     model: Agent.messages
 
                     onContentYChanged: {
@@ -581,17 +599,32 @@ PanelWindow {
                         Rectangle {
                             id: msgCard
                             width: parent.width
-                            implicitHeight: msgCol.implicitHeight + Theme.spaceSm * 2
-                            radius: Theme.radiusSm
+                            implicitHeight: msgCol.implicitHeight + (role === "assistant" ? Theme.spaceXs * 2 : Theme.spaceMd * 2)
+                            radius: Theme.radiusMd
                             color: {
                                 if (role === "user")
-                                    return Theme.surfaceHover;
+                                    return Theme.surfaceOverlayInner;
                                 if (role === "system")
                                     return Theme.accentSoft;
                                 return "transparent";
                             }
-                            border.width: role === "system" ? 1 : 0
-                            border.color: Theme.warning
+                            border.width: role === "assistant" ? 0 : 1
+                            border.color: role === "system" ? Theme.warning : Theme.surfaceOverlayBorder
+
+                            Rectangle {
+                                visible: msgItem.role === "assistant"
+                                width: 2
+                                radius: 1
+                                color: Theme.accent
+                                opacity: 0.65
+                                anchors {
+                                    top: parent.top
+                                    bottom: parent.bottom
+                                    left: parent.left
+                                    topMargin: Theme.spaceXs
+                                    bottomMargin: Theme.spaceXs
+                                }
+                            }
 
                             ColumnLayout {
                                 id: msgCol
@@ -599,9 +632,29 @@ PanelWindow {
                                     top: parent.top
                                     left: parent.left
                                     right: parent.right
-                                    margins: Theme.spaceSm
+                                    topMargin: msgItem.role === "assistant" ? Theme.spaceXs : Theme.spaceMd
+                                    bottomMargin: msgItem.role === "assistant" ? Theme.spaceXs : Theme.spaceMd
+                                    leftMargin: msgItem.role === "assistant" ? Theme.spaceMd : Theme.spaceMd
+                                    rightMargin: msgItem.role === "assistant" ? Theme.spaceXs : Theme.spaceMd
                                 }
-                                spacing: Theme.spaceXs
+                                spacing: Theme.spaceSm
+
+                                Text {
+                                    text: msgItem.role === "assistant"
+                                        ? "knit"
+                                        : (msgItem.role === "system" ? "SYSTEM" : "YOU")
+                                    font.family: msgItem.role === "assistant" ? Theme.fontSerif : Theme.fontMono
+                                    font.italic: msgItem.role === "assistant"
+                                    font.pixelSize: msgItem.role === "assistant" ? Theme.textSm : Theme.text2xs
+                                    font.letterSpacing: msgItem.role === "assistant" ? 0 : 1.0
+                                    color: {
+                                        if (msgItem.role === "assistant")
+                                            return Theme.accent;
+                                        if (msgItem.role === "system")
+                                            return Theme.warning;
+                                        return Theme.inkMuted;
+                                    }
+                                }
 
                                 Flow {
                                     Layout.fillWidth: true
@@ -614,12 +667,12 @@ PanelWindow {
                                         delegate: Rectangle {
                                             required property var modelData
 
-                                            implicitWidth: Math.min(toolRow.implicitWidth + 12, msgCol.width)
-                                            implicitHeight: 20
+                                            implicitWidth: Math.min(toolRow.implicitWidth + 14, msgCol.width)
+                                            implicitHeight: 22
                                             radius: Theme.radiusXs
-                                            color: Theme.surfaceHover
+                                            color: Theme.surfaceOverlayInner
                                             border.width: 1
-                                            border.color: Theme.dividerColor
+                                            border.color: Theme.surfaceOverlayBorder
 
                                             RowLayout {
                                                 id: toolRow
@@ -656,12 +709,12 @@ PanelWindow {
 
                                         delegate: Rectangle {
                                             required property var modelData
-                                            width: 48
-                                            height: 48
+                                            width: 52
+                                            height: 52
                                             radius: Theme.radiusSm
                                             clip: true
                                             border.width: 1
-                                            border.color: Theme.dividerColor
+                                            border.color: Theme.surfaceOverlayBorder
 
                                             Image {
                                                 anchors.fill: parent
@@ -680,7 +733,8 @@ PanelWindow {
                                     textFormat: msgItem.role === "assistant" ? Text.MarkdownText : Text.PlainText
                                     wrapMode: Text.Wrap
                                     font.family: Theme.fontSans
-                                    font.pixelSize: Theme.textSm
+                                    font.pixelSize: Theme.textMd
+                                    lineHeight: msgItem.role === "assistant" ? 1.5 : 1.45
                                     color: msgItem.role === "system" ? Theme.warning : Theme.inkPrimary
                                     linkColor: Theme.accent
                                     onLinkActivated: url => Qt.openUrlExternally(url)

@@ -115,6 +115,25 @@ Singleton {
         ? Qt.rgba(0.94, 0.97, 1.0, 0.40)
         : Qt.rgba(0.10, 0.12, 0.16, 0.58)
 
+    // High-legibility warm overlay surface for reading-heavy dialogs (e.g. PromptBar)
+    readonly property color surfaceOverlay: isLight
+        ? Qt.rgba(0.97, 0.96, 0.94, 0.94)
+        : Qt.rgba(0.11, 0.11, 0.13, 0.93)
+
+    readonly property color surfaceOverlayInner: isLight
+        ? Qt.rgba(0.08, 0.07, 0.06, 0.05)
+        : Qt.rgba(0.96, 0.94, 0.90, 0.06)
+
+    readonly property color surfaceOverlayBorder: isLight
+        ? Qt.rgba(0.10, 0.09, 0.08, 0.14)
+        : Qt.rgba(0.95, 0.92, 0.87, 0.14)
+
+    readonly property color scrim: isLight
+        ? Qt.rgba(0.08, 0.07, 0.06, 0.16)
+        : Qt.rgba(0.03, 0.03, 0.04, 0.36)
+
+    readonly property color inkOnAccent: isLight ? "#FBF9F6" : "#181512"
+
     readonly property color glassSheenTop: isLight
         ? Qt.rgba(1.0, 1.0, 1.0, 0.14)
         : Qt.rgba(0.90, 0.94, 1.0, 0.09)

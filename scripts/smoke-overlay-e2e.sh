@@ -23,7 +23,7 @@ elif [[ -n "${1:-}" ]]; then
   exit 2
 fi
 
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/knit-smoke.XXXXXX")"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ks.XXXXXX")"
 SUP_PID=""
 WATCH_PID=""
 SERVICE_WAS_ACTIVE=0
@@ -358,27 +358,31 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
     systemctl --user stop quickshell.service
   fi
 
-  S3="$TMP_ROOT/suite3"
-  mkdir -p "$S3/data" "$S3/state" "$S3/run"
-  chmod 700 "$S3/run"
+  S3="$TMP_ROOT/s3"
+  S3_RUN="$S3/r"
+  mkdir -p "$S3/data" "$S3/state" "$S3_RUN"
+  chmod 700 "$S3_RUN"
 
-  # Bridge the host Wayland display socket (and Hyprland runtime dir if present)
-  # into the isolated runtime directory so real `qs` can connect cleanly.
+  # Bridge the host Wayland display socket (and Hyprland/PipeWire sockets if present)
+  # into the short isolated runtime directory (<108-byte sun_path limit).
   if [[ "$WAYLAND_DISPLAY" != /* && -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
-    ln -s "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$S3/run/$WAYLAND_DISPLAY"
+    ln -s "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$S3_RUN/$WAYLAND_DISPLAY"
   fi
   if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR/hypr" ]]; then
-    ln -s "$XDG_RUNTIME_DIR/hypr" "$S3/run/hypr"
+    ln -s "$XDG_RUNTIME_DIR/hypr" "$S3_RUN/hypr"
+  fi
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/pipewire-0" ]]; then
+    ln -s "$XDG_RUNTIME_DIR/pipewire-0" "$S3_RUN/pipewire-0"
   fi
 
   env -u QUICKSHELL_CONFIG \
     XDG_DATA_HOME="$S3/data" \
     XDG_STATE_HOME="$S3/state" \
-    XDG_RUNTIME_DIR="$S3/run" \
+    XDG_RUNTIME_DIR="$S3_RUN" \
     "$KNIT" run "$REPO_ROOT/shell" >"$S3/live.log" 2>&1 &
   SUP_PID=$!
 
-  SOCK3="$S3/run/knit/knit.sock"
+  SOCK3="$S3_RUN/knit/knit.sock"
   wait_for_socket "$SOCK3"
 
   wait_for_ipc_state() {
@@ -387,7 +391,7 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
     local out=""
     local i
     for i in $(seq 1 80); do
-      if out="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" inspect ipc state 2>/dev/null)" && [[ -n "$out" ]]; then
+      if out="$(env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" inspect ipc state 2>/dev/null)" && [[ -n "$out" ]]; then
         if python3 - "$out" "$expr" <<'PY' 2>/dev/null; then
 import json, sys
 data = json.loads(sys.argv[1])
@@ -420,10 +424,10 @@ EOF
 {"schemaVersion": 1, "userWidgets": ["SmokeBadge", "BrokenWidget"]}
 EOF
 
-  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user preview >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user preview >/dev/null
   wait_for_ipc_state "d.get('previewing') is True and d.get('userWidgets') == ['SmokeBadge', 'BrokenWidget'] and d.get('agentConnected') is True" "live preview with broken widget"
 
-  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3/run" "$KNIT" user undo >/dev/null
+  env -u QUICKSHELL_CONFIG XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user undo >/dev/null
   wait_for_ipc_state "not d.get('previewing') and d.get('userWidgets') == [] and d.get('agentConnected') is True" "live undo restored state"
 
   kill -TERM "$SUP_PID"

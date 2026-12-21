@@ -288,19 +288,32 @@ PanelWindow {
                 verticalCenter: parent.verticalCenter
                 rightMargin: Theme.spaceMd
             }
-            width: Math.min(implicitWidth, maxAllowedWidth)
-            clip: true
             spacing: Theme.spaceSm
 
-            Repeater {
-                model: Theme.userWidgets
+            // Clip only excess user-widget width so Core controls (Keep|Undo, Audio, Drawer) stay visible.
+            Row {
+                id: userWidgetsRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.spaceSm
+                visible: Theme.userWidgets.length > 0 && width > 0
+                width: Math.min(implicitWidth, Math.max(0, rightZone.maxAllowedWidth - coreRightRow.implicitWidth - Theme.spaceSm))
+                clip: true
 
-                delegate: UserWidgetSlot {
-                    required property var modelData
-                    anchors.verticalCenter: parent.verticalCenter
-                    widgetName: String(modelData)
+                Repeater {
+                    model: Theme.userWidgets
+
+                    delegate: UserWidgetSlot {
+                        required property var modelData
+                        anchors.verticalCenter: parent.verticalCenter
+                        widgetName: String(modelData)
+                    }
                 }
             }
+
+            Row {
+                id: coreRightRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.spaceSm
 
             // Quiet streaming status pill while an ACP turn is active.
             Item {
@@ -345,7 +358,7 @@ PanelWindow {
                         font: busyMetrics.font
                         color: Theme.accent
                         elide: Text.ElideRight
-                        width: Math.min(busyMetrics.width, 160)
+                        width: Math.min(Math.ceil(Math.max(busyMetrics.width, busyMetrics.advanceWidth)) + 2, 160)
                     }
                 }
 
@@ -557,6 +570,7 @@ PanelWindow {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: ShellState.toggleDrawer()
                 }
+            }
             }
         }
     }

@@ -7,6 +7,7 @@ Singleton {
 
     property bool drawerOpen: false
     property bool promptOpen: false
+    property bool pickingFiles: false
     property bool barVisible: true
 
     function toggleDrawer(): void {
@@ -27,6 +28,8 @@ Singleton {
         promptOpen = open;
         if (open)
             drawerOpen = false;
+        else
+            pickingFiles = false;
     }
 
     function toggleBar(): void {

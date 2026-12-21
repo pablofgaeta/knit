@@ -55,7 +55,10 @@ Singleton {
         id: overlayStatusFile
         path: root.overlayStatusPath
         watchChanges: true
-        onFileChanged: reload()
+        onFileChanged: {
+            root._hasDaemonOverlay = false;
+            reload();
+        }
 
         JsonAdapter {
             id: overlayStatus
@@ -172,6 +175,11 @@ Singleton {
         _daemonActiveSnapshot = snapshot;
         _daemonLastRecovery = recovery;
         overlayPrefsFile.reload();
+        overlayStatusFile.reload();
+    }
+
+    function clearDaemonOverlay(): void {
+        _hasDaemonOverlay = false;
         overlayStatusFile.reload();
     }
 

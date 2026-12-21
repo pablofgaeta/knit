@@ -9,8 +9,16 @@ import "../theme"
 Singleton {
     id: root
 
-    readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
-    readonly property string socketPath: runtimeDir + "/knit/knit.sock"
+    readonly property string runtimeDir: {
+        const explicit = Quickshell.env("KNIT_RUNTIME_DIR");
+        if (explicit && explicit.length > 0)
+            return explicit;
+        const xdg = Quickshell.env("XDG_RUNTIME_DIR");
+        if (xdg && xdg.length > 0)
+            return xdg + "/knit";
+        return "/tmp/knit";
+    }
+    readonly property string socketPath: runtimeDir + "/knit.sock"
     readonly property bool connected: daemonSocket.connected
 
     property bool busy: false
@@ -27,7 +35,6 @@ Singleton {
     property bool _localPromptPending: false
     property var _clipFallback: null
     property bool _clipMatchedImage: false
-    property int _clipToken: 0
     property var _clipFiles: []
     property string _overlayErr: ""
 
@@ -48,6 +55,7 @@ Singleton {
                 root.pendingPermission = null;
                 root.statusText = "";
                 root._localPromptPending = false;
+                Theme.clearDaemonOverlay();
             }
         }
 
@@ -87,6 +95,16 @@ Singleton {
         id: clipCleanupProc
     }
 
+    Timer {
+        id: clipTimeout
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (clipPasteProc.running)
+                clipPasteProc.running = false;
+        }
+    }
+
     Process {
         id: clipPasteProc
         command: [
@@ -99,7 +117,8 @@ Singleton {
             "  if printf '%s\\n' \"$types\" | grep -qx \"$m\"; then mime=$m; ext=$e; break; fi; " +
             "done; " +
             "[ -n \"$mime\" ] || exit 0; " +
-            "dir=\"${XDG_RUNTIME_DIR:-/tmp}/knit\"; mkdir -p -m 700 \"$dir\"; " +
+            "dir=\"${KNIT_RUNTIME_DIR:-${XDG_RUNTIME_DIR:+${XDG_RUNTIME_DIR}/knit}}\"; " +
+            "dir=\"${dir:-/tmp/knit-$(id -u)}\"; mkdir -p -m 700 \"$dir\"; " +
             "f=\"$dir/clip-$(date +%s%N).$ext\"; " +
             "if wl-paste --type \"$mime\" > \"$f\" 2>/dev/null && [ -s \"$f\" ]; then printf '%s\\n' \"$f\"; else rm -f \"$f\"; fi"
         ]
@@ -116,6 +135,7 @@ Singleton {
         }
 
         onExited: {
+            clipTimeout.stop();
             const matched = root._clipMatchedImage;
             const fn = root._clipFallback;
             root._clipFallback = null;
@@ -132,15 +152,15 @@ Singleton {
         return true;
     }
 
-    function sendPrompt(text: string): void {
+    function sendPrompt(text: string): bool {
         const trimmed = (text || "").trim();
         const imgs = root.attachments.slice();
         if (trimmed.length === 0 && imgs.length === 0)
-            return;
+            return false;
 
         if (!daemonSocket.connected) {
             root.lastError = "Daemon offline — start knit with 'knit run'";
-            return;
+            return false;
         }
 
         root.lastError = "";
@@ -166,6 +186,7 @@ Singleton {
             text: trimmed,
             images: imgs
         });
+        return true;
     }
 
     function cancel(): void {
@@ -281,9 +302,9 @@ Singleton {
     function pasteClipboardImage(fallbackFn): void {
         if (clipPasteProc.running)
             return;
-        root._clipToken += 1;
         root._clipFallback = fallbackFn;
         root._clipMatchedImage = false;
+        clipTimeout.restart();
         clipPasteProc.running = true;
     }
 
@@ -319,7 +340,9 @@ Singleton {
         case "state": {
             const prevSession = root.sessionId;
             const nextSession = ev.sessionId || "";
-            if (prevSession.length > 0 && nextSession !== prevSession)
+            // Only clear history when switching between two live sessions while idle;
+            // never wipe an in-flight local prompt or a crashed session's partial output.
+            if (!root._localPromptPending && prevSession.length > 0 && nextSession.length > 0 && nextSession !== prevSession)
                 messagesModel.clear();
             root.sessionId = nextSession;
             root.busy = Boolean(ev.busy);
@@ -329,7 +352,7 @@ Singleton {
             root.pendingPermission = ev.pendingPermission || null;
             if (!root.busy)
                 root.statusText = "";
-            else if (hadPerm && root.pendingPermission === null && root.statusText === "Approval needed")
+            else if (root.statusText.length === 0 || (hadPerm && root.pendingPermission === null && root.statusText === "Approval needed"))
                 root.statusText = "Working…";
             Theme.syncOverlayState(
                 Boolean(ev.previewing),
@@ -447,9 +470,16 @@ Singleton {
 
         case "error":
             root.lastError = ev.error || "Unknown error";
-            root.busy = false;
-            root.statusText = "";
-            root._localPromptPending = false;
+            if (root._localPromptPending) {
+                root._localPromptPending = false;
+                root.busy = false;
+                root.statusText = "";
+                if (messagesModel.count >= 2 &&
+                    messagesModel.get(messagesModel.count - 1).role === "assistant" &&
+                    messagesModel.get(messagesModel.count - 2).role === "user") {
+                    messagesModel.remove(messagesModel.count - 2, 2);
+                }
+            }
             root.sendCommand({ type: "status" });
             break;
         }

@@ -17,7 +17,6 @@ PanelWindow {
         ? modelData.name === Compositor.focusedMonitor
         : (Quickshell.screens.length > 0 && modelData === Quickshell.screens[0])
     readonly property bool active: ShellState.promptOpen && isTargetScreen
-    property bool pickingFiles: false
 
     anchors {
         top: true
@@ -26,20 +25,27 @@ PanelWindow {
         bottom: true
     }
 
-    visible: !pickingFiles && (active || card.opacity > 0.01)
+    visible: !ShellState.pickingFiles && (active || card.opacity > 0.01)
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
 
     WlrLayershell.namespace: "shell-prompt"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: (active && !pickingFiles)
+    WlrLayershell.keyboardFocus: (active && !ShellState.pickingFiles)
         ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
+    function focusPromptLater(): void {
+        Qt.callLater(() => {
+            if (root.active && !ShellState.pickingFiles)
+                promptInput.forceActiveFocus();
+        });
+    }
+
     onActiveChanged: {
-        if (active && !pickingFiles) {
+        if (active && !ShellState.pickingFiles) {
             promptInput.text = Agent.draftText;
-            promptInput.forceActiveFocus();
+            focusPromptLater();
         }
     }
 
@@ -49,9 +55,10 @@ PanelWindow {
         const text = promptInput.text.trim();
         if (text.length === 0 && Agent.attachments.length === 0)
             return;
-        Agent.sendPrompt(text);
-        Agent.draftText = "";
-        promptInput.text = "";
+        if (Agent.sendPrompt(text)) {
+            Agent.draftText = "";
+            promptInput.text = "";
+        }
     }
 
     function fileBasename(path: string): string {
@@ -77,29 +84,33 @@ PanelWindow {
         title: "Attach image"
         fileMode: FileDialog.OpenFiles
         nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif)"]
+        onVisibleChanged: {
+            if (!visible && ShellState.pickingFiles) {
+                ShellState.pickingFiles = false;
+                root.focusPromptLater();
+            }
+        }
         onAccepted: {
-            root.pickingFiles = false;
+            ShellState.pickingFiles = false;
             for (let i = 0; i < selectedFiles.length; i++)
                 Agent.addAttachment(String(selectedFiles[i]));
-            if (root.active)
-                promptInput.forceActiveFocus();
+            root.focusPromptLater();
         }
         onRejected: {
-            root.pickingFiles = false;
-            if (root.active)
-                promptInput.forceActiveFocus();
+            ShellState.pickingFiles = false;
+            root.focusPromptLater();
         }
     }
 
     FocusScope {
         anchors.fill: parent
-        focus: root.active && !root.pickingFiles
+        focus: root.active && !ShellState.pickingFiles
 
         Keys.onEscapePressed: ShellState.setPromptOpen(false)
 
         MouseArea {
             anchors.fill: parent
-            enabled: root.active && !root.pickingFiles
+            enabled: root.active && !ShellState.pickingFiles
             onClicked: ShellState.setPromptOpen(false)
         }
 
@@ -184,6 +195,7 @@ PanelWindow {
 
                 // 1. Spotlight-sized input row
                 RowLayout {
+                    id: inputRow
                     Layout.fillWidth: true
                     Layout.preferredHeight: 36
                     spacing: Theme.spaceSm
@@ -277,7 +289,7 @@ PanelWindow {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
-                                root.pickingFiles = true;
+                                ShellState.pickingFiles = true;
                                 imagePicker.open();
                             }
                         }
@@ -342,6 +354,7 @@ PanelWindow {
 
                 // 2. Attached image preview chips
                 Flow {
+                    id: attachmentsFlow
                     Layout.fillWidth: true
                     spacing: Theme.spaceXs
                     visible: Agent.attachments.length > 0
@@ -411,6 +424,7 @@ PanelWindow {
 
                 // 3. Frosted interactive permission card
                 Rectangle {
+                    id: permissionCard
                     Layout.fillWidth: true
                     visible: Agent.pendingPermission !== null
                     implicitHeight: permCol.implicitHeight + Theme.spaceMd * 2
@@ -469,7 +483,7 @@ PanelWindow {
                                     Text {
                                         id: optLabel
                                         anchors.centerIn: parent
-                                        width: Math.min(implicitWidth, parent.width - 12)
+                                        width: Math.min(implicitWidth, Math.max(0, parent.width - 12))
                                         horizontalAlignment: Text.AlignHCenter
                                         elide: Text.ElideRight
                                         text: modelData.name || modelData.optionId
@@ -544,24 +558,36 @@ PanelWindow {
                     id: messageList
                     property bool pinnedToBottom: true
 
+                    readonly property real chromeHeight: (Theme.spaceMd * 2)
+                        + inputRow.implicitHeight
+                        + (attachmentsFlow.visible ? attachmentsFlow.implicitHeight + Theme.spaceSm : 0)
+                        + (permissionCard.visible ? permissionCard.implicitHeight + Theme.spaceSm : 0)
+                        + (errorBanner.visible ? errorBanner.implicitHeight + Theme.spaceSm : 0)
+                        + (footerRow.visible ? footerRow.implicitHeight + Theme.spaceSm * 2 + 2 : 0)
+                        + Theme.spaceSm * 2 + 2
+
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(Math.max(120, card.maxCardHeight - 190), contentHeight)
+                    Layout.preferredHeight: Math.min(contentHeight, Math.max(80, card.maxCardHeight - chromeHeight))
                     visible: Agent.messages.count > 0
                     clip: true
                     spacing: Theme.spaceSm
                     model: Agent.messages
 
+                    onContentYChanged: {
+                        if (dragging || flicking || !atYEnd)
+                            pinnedToBottom = atYEnd;
+                    }
                     onMovementEnded: pinnedToBottom = atYEnd
                     onCountChanged: {
                         pinnedToBottom = true;
                         Qt.callLater(() => {
                             if (contentHeight > height)
-                                contentY = contentHeight - height;
+                                positionViewAtEnd();
                         });
                     }
                     onContentHeightChanged: {
                         if (pinnedToBottom && contentHeight > height)
-                            contentY = contentHeight - height;
+                            positionViewAtEnd();
                     }
 
                     delegate: Item {
@@ -691,6 +717,7 @@ PanelWindow {
 
                 // 5. Quiet error banner
                 Text {
+                    id: errorBanner
                     Layout.fillWidth: true
                     visible: Agent.lastError.length > 0
                     text: Agent.lastError

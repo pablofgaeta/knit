@@ -59,7 +59,7 @@ PanelWindow {
             surfaceRadius: Theme.radiusLg
 
             width: 348
-            height: contentCol.implicitHeight + Theme.spaceLg * 2
+            height: Math.min(Math.max(200, parent.height - Theme.barTotalHeight - Theme.spaceLg * 2), contentCol.implicitHeight + Theme.spaceLg * 2)
 
             anchors {
                 top: parent.top

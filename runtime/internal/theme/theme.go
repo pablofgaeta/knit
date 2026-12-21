@@ -1,0 +1,95 @@
+package theme
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/pablofgaeta/knit/runtime/internal/execx"
+)
+
+// Scheme represents the OS polarity.
+type Scheme string
+
+const (
+	Light Scheme = "light"
+	Dark  Scheme = "dark"
+)
+
+// Applier synchronizes portal color-scheme, wallpaper, and Hyprland borders.
+type Applier struct {
+	Runner         execx.Runner
+	FileExists     func(string) bool
+	LightWallpaper string
+	DarkWallpaper  string
+}
+
+// Apply transitions OS-level theme targets to the requested scheme.
+func (a Applier) Apply(ctx context.Context, scheme Scheme, wallpaperOverride string) error {
+	var dconfScheme, hyprEval, wallpaper string
+
+	switch scheme {
+	case Light:
+		dconfScheme = "'prefer-light'"
+		wallpaper = a.LightWallpaper
+		hyprEval = `hl.config({ general = { col = { active_border = "rgba(faf7f2cc)", inactive_border = "rgba(e6e0d844)" } }, decoration = { active_opacity = 0.92, inactive_opacity = 0.84 } })`
+	case Dark:
+		dconfScheme = "'prefer-dark'"
+		wallpaper = a.DarkWallpaper
+		hyprEval = `hl.config({ general = { col = { active_border = "rgba(dfc19ecc)", inactive_border = "rgba(70768555)" } }, decoration = { active_opacity = 0.88, inactive_opacity = 0.78 } })`
+	default:
+		return fmt.Errorf("invalid theme scheme %q: expected light or dark", scheme)
+	}
+
+	if wallpaperOverride != "" {
+		wallpaper = wallpaperOverride
+	}
+
+	if _, err := a.Runner.LookPath("dconf"); err == nil {
+		_, _ = a.Runner.Run(ctx, "dconf", "write", "/org/gnome/desktop/interface/color-scheme", dconfScheme)
+	}
+
+	if _, err := a.Runner.LookPath("hyprctl"); err != nil {
+		return nil
+	}
+
+	fileExists := a.FileExists
+	if fileExists == nil {
+		fileExists = defaultFileExists
+	}
+
+	if wallpaper != "" && fileExists(wallpaper) {
+		for _, mon := range a.monitors(ctx) {
+			_, _ = a.Runner.Run(ctx, "hyprctl", "hyprpaper", "wallpaper", fmt.Sprintf("%s,%s,cover", mon, wallpaper))
+		}
+	}
+
+	_, _ = a.Runner.Run(ctx, "hyprctl", "eval", hyprEval)
+	return nil
+}
+
+func (a Applier) monitors(ctx context.Context) []string {
+	out, err := a.Runner.Run(ctx, "hyprctl", "monitors", "-j")
+	if err != nil {
+		return nil
+	}
+	var mons []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(out, &mons); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(mons))
+	for _, m := range mons {
+		if m.Name != "" {
+			names = append(names, m.Name)
+		}
+	}
+	return names
+}
+
+func defaultFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}

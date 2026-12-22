@@ -12,6 +12,11 @@ PanelWindow {
     required property var modelData
     screen: modelData
 
+    readonly property bool isTargetScreen: Compositor.focusedMonitor.length > 0
+        ? modelData.name === Compositor.focusedMonitor
+        : (Quickshell.screens.length > 0 && modelData === Quickshell.screens[0])
+    readonly property bool active: ShellState.drawerOpen && isTargetScreen
+
     anchors {
         top: true
         left: true
@@ -19,24 +24,33 @@ PanelWindow {
         bottom: true
     }
 
-    visible: ShellState.drawerOpen || card.opacity > 0.01
+    visible: active || card.opacity > 0.01
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
 
     WlrLayershell.namespace: "shell-drawer"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: ShellState.drawerOpen
-        ? WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: active
+        ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
+    onActiveChanged: {
+        if (active) {
+            contentFlick.contentY = 0;
+            drawerFocus.forceActiveFocus();
+        }
+    }
+
     FocusScope {
+        id: drawerFocus
         anchors.fill: parent
-        focus: ShellState.drawerOpen
+        focus: root.active
 
         Keys.onEscapePressed: ShellState.setDrawerOpen(false)
 
         MouseArea {
             anchors.fill: parent
+            enabled: root.active
             onClicked: ShellState.setDrawerOpen(false)
         }
 
@@ -47,16 +61,16 @@ PanelWindow {
             surfaceRadius: Theme.radiusLg
 
             width: 348
-            height: contentCol.implicitHeight + Theme.spaceLg * 2
+            height: Math.min(Math.max(200, parent.height - Theme.barTotalHeight - Theme.spaceLg * 2), contentCol.implicitHeight + Theme.spaceLg * 2)
 
             anchors {
                 top: parent.top
                 right: parent.right
-                topMargin: Theme.barTotalHeight + 10 + (ShellState.drawerOpen ? 0 : -8)
-                rightMargin: Math.max(20, Theme.barMarginX)
+                topMargin: Theme.barTotalHeight + 10 + (root.active ? 0 : -8)
+                rightMargin: Theme.barMarginX
             }
 
-            opacity: ShellState.drawerOpen ? 1.0 : 0.0
+            opacity: root.active ? 1.0 : 0.0
 
             Behavior on opacity {
                 NumberAnimation {
@@ -76,15 +90,21 @@ PanelWindow {
                 anchors.fill: parent
             }
 
-            ColumnLayout {
-                id: contentCol
-                anchors {
-                    top: parent.top
-                    left: parent.left
-                    right: parent.right
-                    margins: Theme.spaceLg
-                }
-                spacing: Theme.spaceMd
+            Flickable {
+                id: contentFlick
+                anchors.fill: parent
+                clip: true
+                contentWidth: width
+                contentHeight: contentCol.implicitHeight + Theme.spaceLg * 2
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+
+                ColumnLayout {
+                    id: contentCol
+                    x: Theme.spaceLg
+                    y: Theme.spaceLg
+                    width: contentFlick.width - Theme.spaceLg * 2
+                    spacing: Theme.spaceMd
 
                 // 1. Editorial masthead
                 ColumnLayout {
@@ -314,7 +334,7 @@ PanelWindow {
                         delegate: Rectangle {
                             required property var modelData
 
-                            width: ListView.view.width
+                            width: ListView.view ? ListView.view.width : 0
                             height: 28
                             radius: Theme.radiusSm
                             color: modelData.active
@@ -385,6 +405,27 @@ PanelWindow {
                     Item { Layout.fillWidth: true }
 
                     Text {
+                        text: "Ask"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        color: askMouse.containsMouse ? Theme.inkPrimary : Theme.accent
+
+                        MouseArea {
+                            id: askMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: ShellState.setPromptOpen(true)
+                        }
+                    }
+
+                    Text {
+                        text: "·"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
                         text: "Reload"
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.textXs
@@ -419,6 +460,7 @@ PanelWindow {
                             onClicked: ShellState.setDrawerOpen(false)
                         }
                     }
+                }
                 }
             }
         }

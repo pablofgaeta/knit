@@ -5,12 +5,13 @@ Rectangle {
     id: root
 
     property bool elevated: false
+    property bool overlay: false
     property real surfaceRadius: Theme.radiusMd
 
     radius: surfaceRadius
-    color: elevated ? Theme.surfaceElevated : Theme.surface
+    color: overlay ? Theme.surfaceOverlay : (elevated ? Theme.surfaceElevated : Theme.surface)
     border.width: 1
-    border.color: Theme.hairline
+    border.color: overlay ? Theme.surfaceOverlayBorder : Theme.hairline
     clip: true
 
     Behavior on color {
@@ -32,6 +33,7 @@ Rectangle {
         anchors.fill: parent
         anchors.margins: 1
         radius: Math.max(0, root.surfaceRadius - 1)
+        opacity: root.overlay ? 0.45 : 1.0
         gradient: Gradient {
             GradientStop { position: 0.0; color: Theme.glassSheenTop }
             GradientStop { position: 0.5; color: "transparent" }

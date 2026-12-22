@@ -56,6 +56,7 @@ Item {
         id: dragArea
         anchors.fill: parent
         hoverEnabled: true
+        preventStealing: true
         cursorShape: Qt.PointingHandCursor
 
         function updateFromX(mouseX: real): void {

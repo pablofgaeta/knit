@@ -88,8 +88,9 @@ PanelWindow {
                             readonly property bool isFocused: modelData.focused
                             readonly property bool isOccupied: modelData.occupied
 
-                            width: isFocused ? 28 : 22
+                            width: Math.max(isFocused ? 28 : 22, wsLabel.implicitWidth + 12)
                             height: 24
+                            clip: true
 
                             Behavior on width {
                                 NumberAnimation {
@@ -111,6 +112,7 @@ PanelWindow {
                             }
 
                             Text {
+                                id: wsLabel
                                 anchors.centerIn: parent
                                 text: modelData.name
                                 font.family: Theme.fontMono
@@ -273,12 +275,14 @@ PanelWindow {
                 top: parent.top
                 bottom: parent.bottom
             }
-            width: rightZone.implicitWidth + Theme.spaceMd * 2
+            width: rightZone.width + Theme.spaceMd * 2
             surfaceRadius: Theme.barRadius
         }
 
         Row {
             id: rightZone
+            readonly property real maxAllowedWidth: Math.max(120, barFrame.width - (centerCluster.x + centerCluster.width) - Theme.spaceMd * 3)
+
             anchors {
                 right: parent.right
                 verticalCenter: parent.verticalCenter
@@ -286,14 +290,171 @@ PanelWindow {
             }
             spacing: Theme.spaceSm
 
-            Repeater {
-                model: Theme.userWidgets
+            // Clip only excess user-widget width so Core controls (Keep|Undo, Audio, Drawer) stay visible.
+            Row {
+                id: userWidgetsRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.spaceSm
+                visible: Theme.userWidgets.length > 0 && width > 0
+                width: Math.min(implicitWidth, Math.max(0, rightZone.maxAllowedWidth - coreRightRow.implicitWidth - Theme.spaceSm))
+                clip: true
 
-                delegate: UserWidgetSlot {
-                    required property var modelData
-                    anchors.verticalCenter: parent.verticalCenter
-                    widgetName: String(modelData)
+                Repeater {
+                    model: Theme.userWidgets
+
+                    delegate: UserWidgetSlot {
+                        required property var modelData
+                        anchors.verticalCenter: parent.verticalCenter
+                        widgetName: String(modelData)
+                    }
                 }
+            }
+
+            Row {
+                id: coreRightRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.spaceSm
+
+            // Quiet streaming status pill while an ACP turn is active.
+            Item {
+                visible: Agent.busy
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: busyRow.implicitWidth + 14
+                implicitHeight: 24
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusSm
+                    color: busyMouse.containsMouse ? Theme.surfaceHover : Theme.accentSoft
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
+                }
+
+                Row {
+                    id: busyRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 5
+                        height: 5
+                        radius: 2.5
+                        color: Theme.accent
+                    }
+
+                    TextMetrics {
+                        id: busyMetrics
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.textXs
+                        text: Agent.statusText || "Working…"
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: busyMetrics.text
+                        font: busyMetrics.font
+                        color: Theme.accent
+                        elide: Text.ElideRight
+                        width: Math.min(Math.ceil(Math.max(busyMetrics.width, busyMetrics.advanceWidth)) + 2, 160)
+                    }
+                }
+
+                MouseArea {
+                    id: busyMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: ShellState.setPromptOpen(true)
+                }
+            }
+
+            // Quiet preview pill: "Previewing · Keep | Undo".
+            Item {
+                visible: !Agent.busy && Theme.previewing
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: previewRow.implicitWidth + 14
+                implicitHeight: 24
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusSm
+                    color: Theme.surfaceHover
+                    border.width: 1
+                    border.color: Theme.dividerColor
+                }
+
+                Row {
+                    id: previewRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Previewing"
+                        font.family: Theme.fontSerif
+                        font.italic: true
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkSecondary
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "·"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Keep"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        font.weight: Font.Medium
+                        color: keepBarMouse.containsMouse ? Theme.inkPrimary : Theme.accent
+
+                        MouseArea {
+                            id: keepBarMouse
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Agent.overlayAction("keep", "")
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "|"
+                        font.pixelSize: Theme.textXs
+                        color: Theme.inkMuted
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Undo"
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.textXs
+                        color: undoBarMouse.containsMouse ? Theme.inkPrimary : Theme.inkSecondary
+
+                        MouseArea {
+                            id: undoBarMouse
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Agent.overlayAction("undo", "")
+                        }
+                    }
+                }
+            }
+
+            Divider {
+                anchors.verticalCenter: parent.verticalCenter
+                vertical: true
+                visible: Agent.busy || Theme.previewing
             }
 
             Item {
@@ -409,6 +570,7 @@ PanelWindow {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: ShellState.toggleDrawer()
                 }
+            }
             }
         }
     }

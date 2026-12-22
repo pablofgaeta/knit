@@ -22,6 +22,8 @@ Singleton {
     readonly property bool connected: daemonSocket.connected
 
     property bool busy: false
+    property bool authenticating: false
+    property string authMessage: ""
     property string sessionId: ""
     property string agentName: ""
     property string agentVersion: ""
@@ -29,14 +31,19 @@ Singleton {
     property string lastError: ""
     property string draftText: ""
     property var pendingPermission: null
+    property var pendingAuth: null
     property var attachments: []
     readonly property alias messages: messagesModel
 
     property bool _localPromptPending: false
+    property bool _authFailed: false
     property var _clipFallback: null
     property bool _clipMatchedImage: false
     property var _clipFiles: []
     property string _overlayErr: ""
+
+    signal authStarted()
+    signal authFinished(bool ok)
 
     ListModel {
         id: messagesModel
@@ -51,8 +58,12 @@ Singleton {
             if (connected) {
                 root.lastError = "";
             } else {
+                root.authenticating = false;
+                root.authMessage = "";
+                root._authFailed = false;
                 root.busy = false;
                 root.pendingPermission = null;
+                root.pendingAuth = null;
                 root.statusText = "";
                 root._localPromptPending = false;
                 Theme.clearDaemonOverlay();
@@ -205,6 +216,19 @@ Singleton {
             root.statusText = "Working…";
     }
 
+    function respondAuth(requestId: string, methodId: string, cancelled: bool): void {
+        root.sendCommand({
+            type: "auth",
+            requestId: requestId || "",
+            methodId: methodId || "",
+            cancelled: Boolean(cancelled)
+        });
+        if (!requestId || (root.pendingAuth && root.pendingAuth.requestId === requestId))
+            root.pendingAuth = null;
+        if (!cancelled && root.busy)
+            root.statusText = "Opening sign-in…";
+    }
+
     function resetSession(): void {
         if (daemonSocket.connected)
             root.sendCommand({ type: "reset" });
@@ -212,6 +236,8 @@ Singleton {
         root.lastError = "";
         root.statusText = "";
         root.pendingPermission = null;
+        root.pendingAuth = null;
+        root._authFailed = false;
         root._localPromptPending = false;
         const stale = root._clipFiles.filter(f => root.attachments.indexOf(f) === -1);
         root._cleanupClipFiles(stale);
@@ -342,19 +368,32 @@ Singleton {
             const prevSession = root.sessionId;
             const nextSession = ev.sessionId || "";
             // Only clear history when switching between two live sessions while idle;
-            // never wipe an in-flight local prompt or a crashed session's partial output.
-            if (!root._localPromptPending && prevSession.length > 0 && nextSession.length > 0 && nextSession !== prevSession)
+            // never wipe an in-flight local prompt, mid-session re-auth, or crashed output.
+            if (!root._localPromptPending && !root.busy && !ev.busy && prevSession.length > 0 && nextSession.length > 0 && nextSession !== prevSession)
                 messagesModel.clear();
             root.sessionId = nextSession;
+            root.authenticating = Boolean(ev.authenticating);
             root.busy = Boolean(ev.busy);
             root.agentName = ev.agentName || "";
             root.agentVersion = ev.agentVersion || "";
             const hadPerm = root.pendingPermission !== null;
             root.pendingPermission = ev.pendingPermission || null;
-            if (!root.busy)
-                root.statusText = "";
-            else if (root.statusText.length === 0 || (hadPerm && root.pendingPermission === null && root.statusText === "Approval needed"))
-                root.statusText = "Working…";
+            root.pendingAuth = ev.pendingAuth || null;
+            if (root.pendingAuth !== null) {
+                root.authMessage = "";
+                root.statusText = "Sign-in required";
+            } else if (root.authenticating) {
+                root.authMessage = ev.authName
+                    ? ("Sign in (" + ev.authName + ") in your browser…")
+                    : "Sign in in your browser…";
+                root.statusText = root.authMessage;
+            } else {
+                root.authMessage = "";
+                if (!root.busy)
+                    root.statusText = "";
+                else if (root.statusText.length === 0 || (hadPerm && root.pendingPermission === null && root.statusText === "Approval needed"))
+                    root.statusText = "Working…";
+            }
             Theme.syncOverlayState(
                 Boolean(ev.previewing),
                 ev.activeSnapshot || "",
@@ -443,13 +482,51 @@ Singleton {
             root.statusText = "Approval needed";
             break;
 
+        case "auth_request":
+            root.pendingAuth = {
+                requestId: ev.requestId || "",
+                agentName: ev.agentName || "",
+                methods: ev.authMethods || []
+            };
+            root.statusText = "Sign-in required";
+            break;
+
+        case "auth_status":
+            root.pendingAuth = null;
+            if (ev.kind === "authenticating") {
+                root._authFailed = false;
+                root.authenticating = true;
+                root.authMessage = ev.authName
+                    ? ("Sign in (" + ev.authName + ") in your browser…")
+                    : "Sign in in your browser…";
+                root.statusText = root.authMessage;
+                root.authStarted();
+            } else if (ev.kind === "done") {
+                root._authFailed = false;
+                root.authenticating = false;
+                root.authMessage = "";
+                root.statusText = "Signed in · continuing…";
+                root.authFinished(true);
+            } else if (ev.kind === "failed") {
+                root._authFailed = true;
+                root.authenticating = false;
+                root.authMessage = "";
+                root.lastError = "Sign-in did not finish (" + (ev.error || "cancelled") + "). Try again or sign in with your configured ACP agent.";
+                root.authFinished(false);
+            }
+            break;
+
         case "prompt_done":
+            root.authenticating = false;
             root.busy = false;
+            root.authMessage = "";
             root.statusText = "";
             root.pendingPermission = null;
+            root.pendingAuth = null;
             root._localPromptPending = false;
-            if (ev.error && ev.error.length > 0)
+            if (ev.error && ev.error.length > 0 && !root._authFailed)
                 root.lastError = ev.error;
+            root._authFailed = false;
             break;
 
         case "watchdog": {
@@ -471,6 +548,9 @@ Singleton {
 
         case "error":
             root.lastError = ev.error || "Unknown error";
+            root.authenticating = false;
+            root.authMessage = "";
+            root.pendingAuth = null;
             if (root._localPromptPending) {
                 root._localPromptPending = false;
                 root.busy = false;

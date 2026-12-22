@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset KNIT_RUNTIME_DIR
 
 # End-to-end smoke test for knit's overlay lifecycle (preview/keep/undo),
 # Unix daemon socket, and crash-loop watchdog auto-recovery.
@@ -9,7 +10,7 @@ set -euo pipefail
 # ~/.local/state/knit, or running desktop bar.
 #
 # Pass `--live` to additionally run a live Wayland/Quickshell smoke check
-# against `./shell` (temporarily stopping/restoring quickshell.service).
+# against `./shell` (temporarily stopping/restoring knit.service or legacy quickshell.service).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIVE_MODE=0
@@ -26,7 +27,7 @@ fi
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ks.XXXXXX")"
 SUP_PID=""
 WATCH_PID=""
-SERVICE_WAS_ACTIVE=0
+ACTIVE_SERVICES=()
 
 cleanup() {
   local rc=$?
@@ -39,9 +40,9 @@ cleanup() {
     kill -TERM "$SUP_PID" 2>/dev/null || true
     wait "$SUP_PID" 2>/dev/null || true
   fi
-  if [[ "$SERVICE_WAS_ACTIVE" -eq 1 ]]; then
-    systemctl --user start quickshell.service 2>/dev/null || true
-  fi
+  for svc in "${ACTIVE_SERVICES[@]}"; do
+    systemctl --user start "$svc" 2>/dev/null || true
+  done
   rm -rf "$TMP_ROOT"
   exit "$rc"
 }
@@ -359,11 +360,117 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
   log "=== Suite 3 (--live): Real Quickshell + isolated overlay ==="
   [[ -n "${WAYLAND_DISPLAY:-}" ]] || fail "--live requires an active Wayland session"
 
-  if systemctl --user is-active --quiet quickshell.service 2>/dev/null; then
-    SERVICE_WAS_ACTIVE=1
-    log "Stopping quickshell.service temporarily (will restore on exit)..."
-    systemctl --user stop quickshell.service
+  # Offscreen Qt6 pixel QA check: verify PromptFormatting styles markdown, code,
+  # angle-bracket, and bare URLs in accent color with zero Qt default blue pixels.
+  S3_PX="$TMP_ROOT/s3-px"
+  mkdir -p "$S3_PX"
+  cat >"$S3_PX/shell.qml" <<EOF
+import QtQuick
+import Quickshell
+import "file://$REPO_ROOT/shell/modules/prompt/PromptFormatting.js" as PF
+
+ShellRoot {
+    FloatingWindow {
+        implicitWidth: 640
+        implicitHeight: 160
+        visible: true
+        color: "#ffffff"
+        Rectangle {
+            id: box
+            width: 640
+            height: 160
+            color: "#ffffff"
+            Text {
+                anchors.fill: parent
+                anchors.margins: 12
+                font.pixelSize: 18
+                wrapMode: Text.Wrap
+                textFormat: Text.MarkdownText
+                text: PF.formatAssistantText(
+                    "Links: [docs](https://example.com/a_(b)) and [\`snow.jpg\`](file:///tmp/snow.jpg) and <https://example.org/x> and \"https://example.net/y_(1).\" and [stream](https://example.com/very-long-unclosed-streaming-url-1234567890",
+                    "#8c4a2b"
+                )
+            }
+        }
+        Timer {
+            interval: 200
+            running: true
+            repeat: false
+            onTriggered: {
+                if (!box.grabToImage(function(res) {
+                    res.saveToFile("$S3_PX/links.png");
+                    Qt.quit();
+                })) {
+                    Qt.quit();
+                }
+            }
+        }
+    }
+}
+EOF
+  if ! QT_QPA_PLATFORM=offscreen timeout 15 qs -p "$S3_PX" >"$S3_PX/offscreen.log" 2>&1; then
+    cat "$S3_PX/offscreen.log" >&2
+    fail "offscreen QML link render failed"
   fi
+  python3 - "$S3_PX/links.png" <<'PY' || fail "offscreen link pixel check failed"
+import struct, sys, zlib
+
+data = open(sys.argv[1], "rb").read()
+pos, idat = 8, bytearray()
+w = h = ct = 0
+while pos < len(data):
+    length, ctype = struct.unpack(">I4s", data[pos:pos+8])
+    chunk = data[pos+8:pos+8+length]
+    pos += 12 + length
+    if ctype == b"IHDR":
+        w, h, _, ct = struct.unpack(">IIBB", chunk[:10])
+    elif ctype == b"IDAT":
+        idat.extend(chunk)
+bpp = 4 if ct == 6 else 3
+raw = zlib.decompress(bytes(idat))
+stride = w * bpp
+prev = bytes(stride)
+idx = 0
+accent_px = 0
+blue_px = 0
+for _ in range(h):
+    flt = raw[idx]; idx += 1
+    cur = bytearray(raw[idx:idx+stride]); idx += stride
+    if flt == 1:
+        for i in range(bpp, stride): cur[i] = (cur[i] + cur[i-bpp]) & 0xff
+    elif flt == 2:
+        for i in range(stride): cur[i] = (cur[i] + prev[i]) & 0xff
+    elif flt == 3:
+        for i in range(stride):
+            a = cur[i-bpp] if i >= bpp else 0
+            cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xff
+    elif flt == 4:
+        for i in range(stride):
+            a = cur[i-bpp] if i >= bpp else 0; b = prev[i]; c = prev[i-bpp] if i >= bpp else 0
+            p = a + b - c
+            pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+            pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            cur[i] = (cur[i] + pr) & 0xff
+    prev = bytes(cur)
+    for x in range(w):
+        r, g, b = cur[x*bpp], cur[x*bpp+1], cur[x*bpp+2]
+        if abs(r - 0x8c) <= 8 and abs(g - 0x4a) <= 8 and abs(b - 0x2b) <= 8:
+            accent_px += 1
+        if r < 40 and g < 40 and b > 200:
+            blue_px += 1
+if accent_px < 100 or blue_px != 0:
+    print(f"unexpected link pixels: accent_px={accent_px}, blue_px={blue_px}", file=sys.stderr)
+    sys.exit(1)
+PY
+  log "Offscreen link pixel check PASSED"
+
+  for svc in knit.service quickshell.service; do
+    if systemctl --user is-active --quiet "$svc" 2>/dev/null; then
+      ACTIVE_SERVICES+=("$svc")
+      log "Stopping $svc temporarily (will restore on exit)..."
+      systemctl --user stop "$svc"
+    fi
+  done
 
   S3="$TMP_ROOT/s3"
   S3_RUN="$S3/r"
@@ -382,7 +489,7 @@ if [[ "$LIVE_MODE" -eq 1 ]]; then
     ln -s "$XDG_RUNTIME_DIR/pipewire-0" "$S3_RUN/pipewire-0"
   fi
 
-  env -u QUICKSHELL_CONFIG \
+  env -u QUICKSHELL_CONFIG -u KNIT_RUNTIME_DIR \
     XDG_CONFIG_HOME="$S3/config" \
     XDG_DATA_HOME="$S3/data" \
     XDG_STATE_HOME="$S3/state" \
@@ -433,10 +540,27 @@ EOF
 EOF
 
   env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user preview >/dev/null
-  wait_for_ipc_state "d.get('previewing') is True and d.get('userWidgets') == ['SmokeBadge', 'BrokenWidget'] and d.get('agentConnected') is True" "live preview with broken widget"
+  wait_for_ipc_state "d.get('previewing') is True and d.get('userWidgets') == ['SmokeBadge', 'BrokenWidget'] and d.get('agentConnected') is True and d.get('widgetStates', {}).get('SmokeBadge', {}).get('status') == 'ready' and d.get('widgetStates', {}).get('SmokeBadge', {}).get('detail') == 'SMOKE' and d.get('widgetStates', {}).get('BrokenWidget', {}).get('status') == 'error'" "live preview with working and broken widgets"
 
-  env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user undo >/dev/null
-  wait_for_ipc_state "not d.get('previewing') and d.get('userWidgets') == [] and d.get('agentConnected') is True" "live undo restored state"
+  # Targeted widget hot-reload: edit SmokeBadge.qml and invoke reloadWidgets without restarting qs.
+  cat >"$S3/data/knit/draft/widgets/SmokeBadge.qml" <<'EOF'
+import QtQuick
+Text { text: "SMOKE-V2"; color: "#DFC19E"; font.pixelSize: 11 }
+EOF
+  env -u QUICKSHELL_CONFIG XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" inspect ipc reloadWidgets >/dev/null
+  wait_for_ipc_state "d.get('widgetRevision', 0) >= 1 and d.get('agentConnected') is True and d.get('widgetStates', {}).get('SmokeBadge', {}).get('status') == 'ready' and d.get('widgetStates', {}).get('SmokeBadge', {}).get('detail') == 'SMOKE-V2'" "targeted widget reload rendered updated SmokeBadge"
+  if grep -q "failed to load user widget: SmokeBadge" "$S3/live.log"; then
+    cat "$S3/live.log" >&2
+    fail "SmokeBadge logged a widget load error during live hot-reload"
+  fi
+
+  # Regression check: a daemon "reset" broadcastState() must not wipe live widgetStates.
+  sock_cmd "$SOCK3" '{"type":"reset"}' state >/dev/null
+  sleep 0.2
+  wait_for_ipc_state "d.get('widgetStates', {}).get('SmokeBadge', {}).get('status') == 'ready' and d.get('widgetStates', {}).get('SmokeBadge', {}).get('detail') == 'SMOKE-V2'" "widgetStates preserved across daemon state broadcast"
+
+  env -u QUICKSHELL_CONFIG -u KNIT_RUNTIME_DIR XDG_CONFIG_HOME="$S3/config" XDG_DATA_HOME="$S3/data" XDG_STATE_HOME="$S3/state" XDG_RUNTIME_DIR="$S3_RUN" "$KNIT" user undo >/dev/null
+  wait_for_ipc_state "not d.get('previewing') and d.get('userWidgets') == [] and d.get('widgetStates', {}) == {} and d.get('agentConnected') is True" "live undo restored state and cleared widgetStates"
 
   kill -TERM "$SUP_PID"
   wait "$SUP_PID" || true

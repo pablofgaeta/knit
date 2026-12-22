@@ -137,65 +137,65 @@ Singleton {
     readonly property int textLg: 16
     readonly property int textEditorial: 20
 
-    // Default frosted editorial theme tokens (Light & Dark)
+    // Default frosted Nordic Wool theme tokens (Light & Dark)
     readonly property color surface: isLight
-        ? Qt.rgba(0.96, 0.95, 0.93, 0.62)
-        : Qt.rgba(0.09, 0.09, 0.11, 0.74)
+        ? Qt.rgba(0.96, 0.965, 0.97, 0.64)
+        : Qt.rgba(0.07, 0.08, 0.11, 0.76)
 
     readonly property color surfaceElevated: isLight
-        ? Qt.rgba(0.96, 0.95, 0.93, 0.80)
-        : Qt.rgba(0.10, 0.10, 0.12, 0.84)
+        ? Qt.rgba(0.96, 0.965, 0.97, 0.82)
+        : Qt.rgba(0.08, 0.095, 0.125, 0.86)
 
-    // High-legibility warm overlay surface for reading-heavy dialogs (e.g. PromptBar)
+    // High-legibility overlay surface for reading-heavy dialogs (e.g. PromptBar)
     readonly property color surfaceOverlay: isLight
-        ? Qt.rgba(0.97, 0.96, 0.94, 0.94)
-        : Qt.rgba(0.11, 0.11, 0.13, 0.93)
+        ? Qt.rgba(0.965, 0.97, 0.98, 0.94)
+        : Qt.rgba(0.085, 0.10, 0.13, 0.94)
 
     readonly property color surfaceOverlayInner: isLight
-        ? Qt.rgba(0.08, 0.07, 0.06, 0.05)
-        : Qt.rgba(0.96, 0.94, 0.90, 0.06)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.05)
+        : Qt.rgba(0.93, 0.95, 0.97, 0.06)
 
     readonly property color surfaceOverlayBorder: isLight
-        ? Qt.rgba(0.10, 0.09, 0.08, 0.14)
-        : Qt.rgba(0.95, 0.92, 0.87, 0.14)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.13)
+        : Qt.rgba(0.93, 0.95, 0.97, 0.14)
 
     readonly property color scrim: isLight
-        ? Qt.rgba(0.08, 0.07, 0.06, 0.16)
-        : Qt.rgba(0.03, 0.03, 0.04, 0.36)
+        ? Qt.rgba(0.06, 0.08, 0.11, 0.16)
+        : Qt.rgba(0.02, 0.03, 0.05, 0.38)
 
-    readonly property color inkOnAccent: isLight ? "#FBF9F6" : "#181512"
+    readonly property color inkOnAccent: isLight ? "#FFFAFA" : "#181012"
 
     readonly property color glassSheenTop: isLight
-        ? Qt.rgba(1.0, 1.0, 1.0, 0.18)
-        : Qt.rgba(0.96, 0.94, 0.90, 0.05)
+        ? Qt.rgba(1.0, 1.0, 1.0, 0.22)
+        : Qt.rgba(0.93, 0.95, 0.98, 0.06)
 
     readonly property color surfaceHover: isLight
-        ? Qt.rgba(0.08, 0.09, 0.11, 0.08)
-        : Qt.rgba(0.95, 0.96, 1.0, 0.09)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.08)
+        : Qt.rgba(0.93, 0.95, 0.98, 0.09)
 
     readonly property color surfaceActive: isLight
-        ? Qt.rgba(0.08, 0.09, 0.11, 0.13)
-        : Qt.rgba(0.95, 0.96, 1.0, 0.15)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.13)
+        : Qt.rgba(0.93, 0.95, 0.98, 0.15)
 
     readonly property color hairline: isLight
-        ? Qt.rgba(0.12, 0.11, 0.10, 0.14)
-        : Qt.rgba(0.95, 0.92, 0.87, 0.16)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.14)
+        : Qt.rgba(0.93, 0.95, 0.98, 0.15)
 
     readonly property color dividerColor: isLight
-        ? Qt.rgba(0.10, 0.10, 0.12, 0.15)
-        : Qt.rgba(0.94, 0.95, 0.98, 0.14)
+        ? Qt.rgba(0.08, 0.10, 0.13, 0.14)
+        : Qt.rgba(0.93, 0.95, 0.98, 0.14)
 
     // Ink / text hierarchy
-    readonly property color inkPrimary: isLight ? "#151517" : "#F2F0EC"
-    readonly property color inkSecondary: isLight ? "#3B3A3E" : "#B8B5AF"
-    readonly property color inkMuted: isLight ? "#59575C" : "#868480"
+    readonly property color inkPrimary: isLight ? "#141A21" : "#EDF1F5"
+    readonly property color inkSecondary: isLight ? "#3D4754" : "#AEB7C2"
+    readonly property color inkMuted: isLight ? "#626E7D" : "#7A8594"
 
-    // Accent: deep terracotta in light mode, moonlit warm sand in dark mode
-    readonly property color accent: isLight ? "#8C4A2B" : "#DFC19E"
+    // Accent: Nordic Wool crimson yarn in light mode, warm coral-crimson in dark mode
+    readonly property color accent: isLight ? "#C2343D" : "#E8646A"
     readonly property color accentSoft: isLight
-        ? Qt.rgba(0.55, 0.29, 0.17, 0.15)
-        : Qt.rgba(0.87, 0.76, 0.62, 0.17)
-    readonly property color warning: isLight ? "#A63D2B" : "#E08268"
+        ? Qt.rgba(0.76, 0.20, 0.24, 0.14)
+        : Qt.rgba(0.91, 0.39, 0.42, 0.18)
+    readonly property color warning: isLight ? "#945B08" : "#E6B04C"
 
     // Layout metrics aligned with Hyprland gaps_out (20px) and rounding (10px)
     readonly property int barHeight: 34

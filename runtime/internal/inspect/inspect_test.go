@@ -94,3 +94,37 @@ func TestShotBarExtractsShellBarGeometry(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestInspectorRespectsNoneBackends(t *testing.T) {
+	runner := &fakeRunner{}
+	insp := Inspector{
+		Runner:     runner,
+		Compositor: "none",
+		Shell:      "none",
+	}
+
+	report := insp.State(context.Background())
+	if string(report.Monitors) != "null" || string(report.Shell) != "null" {
+		t.Fatalf("expected null report fields when backends disabled, got %+v", report)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected zero external commands, got %v", runner.calls)
+	}
+
+	if _, err := insp.IPC(context.Background(), "state"); err == nil {
+		t.Fatal("expected IPC error when shell backend is none")
+	}
+
+	outPath, err := insp.Shot(context.Background(), ShotOptions{OutputPath: "/tmp/shot.png", BarOnly: true})
+	if err != nil {
+		t.Fatalf("shot failed: %v", err)
+	}
+	if outPath != "/tmp/shot.png" {
+		t.Fatalf("outPath = %q, want /tmp/shot.png", outPath)
+	}
+	for _, c := range runner.calls {
+		if c.name == "hyprctl" {
+			t.Fatalf("expected Shot with Compositor=none not to call hyprctl, got %v", runner.calls)
+		}
+	}
+}

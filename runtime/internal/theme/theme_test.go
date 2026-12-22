@@ -86,3 +86,28 @@ func TestLoadDefaultsReadsJSONAndHandlesMissing(t *testing.T) {
 		t.Fatalf("expected empty defaults for malformed JSON, got %+v", bad)
 	}
 }
+
+func TestApplyWithCompositorNoneSkipsHyprctl(t *testing.T) {
+	runner := &recordedRunner{
+		monitors: `[{"name":"DP-3"}]`,
+	}
+	applier := Applier{
+		Runner:         runner,
+		Compositor:     "none",
+		FileExists:     func(string) bool { return true },
+		LightWallpaper: "/wallpapers/day.jpg",
+		DarkWallpaper:  "/wallpapers/night.jpg",
+	}
+
+	if err := applier.Apply(context.Background(), Dark, ""); err != nil {
+		t.Fatalf("apply dark failed: %v", err)
+	}
+
+	joined := strings.Join(runner.calls, "\n")
+	if !strings.Contains(joined, "dconf write /org/gnome/desktop/interface/color-scheme 'prefer-dark'") {
+		t.Fatalf("expected dconf call, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "hyprctl") {
+		t.Fatalf("expected no hyprctl calls when compositor is none, got:\n%s", joined)
+	}
+}

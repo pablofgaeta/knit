@@ -1,0 +1,9 @@
+pre-push:
+  parallel: true
+  commands:
+    secrets:
+      run: gitleaks dir . --no-banner
+    tests:
+      run: go -C runtime test -race ./...
+    formatting:
+      run: nix fmt -- --fail-on-change

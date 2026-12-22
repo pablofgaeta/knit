@@ -7,6 +7,7 @@ self: {
   cfg = config.programs.knit;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.knit;
   shellSource = ../../shell;
+  escapeSystemdEnv = s: builtins.replaceStrings ["\\" "\"" "%"] ["\\\\" "\\\"" "%%"] s;
 in {
   options.programs.knit = {
     enable = lib.mkEnableOption "knit desktop shell";
@@ -48,26 +49,34 @@ in {
       qt6.qtsvg
       qt6.qtdeclarative
       grim
+      wl-clipboard
       inter
       ibm-plex
     ];
 
     xdg.configFile."quickshell".source = shellSource;
+    xdg.configFile."knit/defaults.json".text = builtins.toJSON {
+      lightWallpaper = cfg.lightWallpaper;
+      darkWallpaper = cfg.darkWallpaper;
+    };
 
     systemd.user.services.quickshell = {
       Unit = {
         Description = "knit Quickshell desktop environment";
         After = ["graphical-session.target"];
         PartOf = ["graphical-session.target"];
+        StartLimitIntervalSec = 60;
+        StartLimitBurst = 3;
         X-Restart-Triggers = ["${shellSource}"];
       };
       Service = {
-        ExecStart = "${pkgs.quickshell}/bin/qs";
+        ExecStart = "${cfg.package}/bin/knit run";
         Environment =
-          lib.optional (cfg.lightWallpaper != "") "KNIT_LIGHT_WALLPAPER=${cfg.lightWallpaper}"
-          ++ lib.optional (cfg.darkWallpaper != "") "KNIT_DARK_WALLPAPER=${cfg.darkWallpaper}";
+          lib.optional (cfg.lightWallpaper != "") "\"KNIT_LIGHT_WALLPAPER=${escapeSystemdEnv cfg.lightWallpaper}\""
+          ++ lib.optional (cfg.darkWallpaper != "") "\"KNIT_DARK_WALLPAPER=${escapeSystemdEnv cfg.darkWallpaper}\"";
         Restart = "on-failure";
         RestartSec = 1;
+        RestartPreventExitStatus = 2;
       };
       Install.WantedBy = ["graphical-session.target"];
     };

@@ -7,12 +7,14 @@ Item {
 
     required property string widgetName
 
-    readonly property string widgetSource: widgetName.length > 0
+    readonly property bool validName: /^[A-Za-z0-9._-]+$/.test(widgetName) && widgetName.indexOf("..") === -1
+    readonly property string widgetSource: validName
         ? "file://" + Theme.userActiveDir + "/widgets/" + widgetName + ".qml"
         : ""
 
-    implicitWidth: loader.status === Loader.Ready ? loader.implicitWidth : 0
-    implicitHeight: loader.status === Loader.Ready ? loader.implicitHeight : 0
+    implicitWidth: loader.status === Loader.Ready ? Math.min(loader.implicitWidth, 240) : 0
+    implicitHeight: loader.status === Loader.Ready ? Math.min(loader.implicitHeight, Theme.barHeight - 6) : 0
+    clip: true
     visible: loader.status === Loader.Ready
 
     Loader {

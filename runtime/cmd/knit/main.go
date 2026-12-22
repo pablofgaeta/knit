@@ -11,20 +11,35 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 	"github.com/pablofgaeta/knit/runtime/internal/inspect"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/theme"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
+	"github.com/pablofgaeta/knit/runtime/internal/watchdog"
 )
 
 const version = "0.1.0-dev"
 
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e exitCodeError) Error() string { return e.err.Error() }
+func (e exitCodeError) Unwrap() error { return e.err }
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "knit: %v\n", err)
-		os.Exit(1)
+		code := 1
+		var exitErr exitCodeError
+		if errors.As(err, &exitErr) {
+			code = exitErr.code
+		}
+		os.Exit(code)
 	}
 }
 
@@ -48,9 +63,11 @@ func run(args []string) error {
 	case "inspect":
 		return runInspect(ctx, layout, runner, args[1:])
 	case "theme":
-		return runTheme(ctx, runner, args[1:])
+		return runTheme(ctx, layout, runner, args[1:])
 	case "dev":
 		return runDev(layout, args[1:])
+	case "run":
+		return runSupervisor(ctx, layout, runner, args[1:])
 	case "user":
 		return runUser(ctx, layout, runner, args[1:])
 	default:
@@ -118,7 +135,7 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 	}
 }
 
-func runTheme(ctx context.Context, runner execx.Runner, args []string) error {
+func runTheme(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
 	if len(args) < 1 {
 		return errors.New("usage: knit theme <light|dark> [wallpaper-path]")
 	}
@@ -127,10 +144,20 @@ func runTheme(ctx context.Context, runner execx.Runner, args []string) error {
 		wallpaper = args[1]
 	}
 
+	defaults := theme.LoadDefaults(layout.DefaultsFile())
+	lightWP := os.Getenv("KNIT_LIGHT_WALLPAPER")
+	if lightWP == "" {
+		lightWP = defaults.LightWallpaper
+	}
+	darkWP := os.Getenv("KNIT_DARK_WALLPAPER")
+	if darkWP == "" {
+		darkWP = defaults.DarkWallpaper
+	}
+
 	applier := theme.Applier{
 		Runner:         runner,
-		LightWallpaper: os.Getenv("KNIT_LIGHT_WALLPAPER"),
-		DarkWallpaper:  os.Getenv("KNIT_DARK_WALLPAPER"),
+		LightWallpaper: lightWP,
+		DarkWallpaper:  darkWP,
 	}
 	return applier.Apply(ctx, theme.Scheme(args[0]), wallpaper)
 }
@@ -153,33 +180,40 @@ func runDev(layout paths.Layout, args []string) error {
 	if _, err := os.Stat(filepath.Join(absDir, "shell.qml")); err != nil {
 		return fmt.Errorf("shell.qml not found in %s", absDir)
 	}
+	_ = os.MkdirAll(layout.StateDir, 0o755)
 
 	wasActive := exec.Command("systemctl", "--user", "is-active", "--quiet", "quickshell.service").Run() == nil
 	if wasActive {
 		_ = exec.Command("systemctl", "--user", "stop", "quickshell.service").Run()
+		defer func() {
+			_ = exec.Command("systemctl", "--user", "start", "quickshell.service").Run()
+		}()
 	}
 
+	if err := paths.EnsurePrivateDir(layout.RuntimeDir); err != nil {
+		return err
+	}
 	devFile := layout.DevPathFile()
 	if err := os.WriteFile(devFile, []byte(absDir), 0o600); err != nil {
 		return err
 	}
-
-	cleanup := func() {
+	defer func() {
 		_ = os.Remove(devFile)
-		if wasActive {
-			_ = exec.Command("systemctl", "--user", "start", "quickshell.service").Run()
-		}
-	}
-	defer cleanup()
+	}()
 
 	cmd := exec.Command("qs", "-p", absDir)
+	env := append(os.Environ(), "KNIT_RUNTIME_DIR="+layout.RuntimeDir)
+	if os.Getenv("QT_QPA_PLATFORMTHEME") == "" {
+		env = append(env, "QT_QPA_PLATFORMTHEME=xdgdesktopportal")
+	}
+	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
@@ -189,16 +223,91 @@ func runDev(layout paths.Layout, args []string) error {
 	select {
 	case <-sigCh:
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		<-doneCh
+		select {
+		case <-doneCh:
+		case <-sigCh:
+			_ = cmd.Process.Kill()
+			<-doneCh
+		case <-time.After(3 * time.Second):
+			_ = cmd.Process.Kill()
+			<-doneCh
+		}
 		return nil
 	case err := <-doneCh:
 		return err
 	}
 }
 
+func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
+	_ = os.MkdirAll(layout.StateDir, 0o755)
+
+	store := userstore.Store{Layout: layout, Runner: runner}
+	if _, initErr := store.Init(ctx); initErr != nil {
+		fmt.Fprintf(os.Stderr, "knit: warning: failed to initialize user store: %v\n", initErr)
+	}
+
+	shellDir := ""
+	if len(args) > 0 {
+		absDir, err := filepath.Abs(args[0])
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(absDir, "shell.qml")); err != nil {
+			return fmt.Errorf("shell.qml not found in %s", absDir)
+		}
+		shellDir = absDir
+		if err := paths.EnsurePrivateDir(layout.RuntimeDir); err != nil {
+			return err
+		}
+		devFile := layout.DevPathFile()
+		if err := os.WriteFile(devFile, []byte(absDir), 0o600); err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.Remove(devFile)
+		}()
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	sup := watchdog.Supervisor{
+		ShellDir:   shellDir,
+		RuntimeDir: layout.RuntimeDir,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Recover: func(recCtx context.Context, stderrTail string) (string, error) {
+			reason := summarizeRecoveryReason(stderrTail)
+			res, err := store.Recover(recCtx, reason)
+			if err != nil {
+				return "", err
+			}
+			reloadHyprland(recCtx, runner)
+			return fmt.Sprintf("%s -> %s", res.Action, res.RestoredSnapshot), nil
+		},
+		OnEvent: func(ev watchdog.Event) {
+			switch ev.Kind {
+			case watchdog.EventCrashLoop:
+				fmt.Fprintf(os.Stderr, "knit: crash loop detected, attempting automatic recovery\n")
+			case watchdog.EventRecovered:
+				fmt.Fprintf(os.Stderr, "knit: recovered overlay (%s); restarting shell\n", ev.Recovery)
+			case watchdog.EventRecoveryError:
+				fmt.Fprintf(os.Stderr, "knit: automatic recovery failed: %v\n", ev.Err)
+			}
+		},
+	}
+
+	err := sup.Run(sigCtx)
+	if errors.Is(err, watchdog.ErrCrashLoop) {
+		// Exit code 2 signals systemd RestartPreventExitStatus so it does not spin forever.
+		return exitCodeError{code: 2, err: err}
+	}
+	return err
+}
+
 func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: knit user <init|status|keep|undo>")
+		return errors.New("usage: knit user <init|status|preview|keep [message]|undo>")
 	}
 	store := userstore.Store{Layout: layout, Runner: runner}
 
@@ -215,12 +324,20 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 			return err
 		}
 		return printJSON(st)
+	case "preview":
+		st, err := store.Preview(ctx)
+		if err != nil {
+			return err
+		}
+		reloadLiveDesktop(ctx, layout, runner, "")
+		return printJSON(st)
 	case "keep":
 		msg := strings.Join(args[1:], " ")
 		id, err := store.Keep(ctx, msg)
 		if err != nil {
 			return err
 		}
+		reloadLiveDesktop(ctx, layout, runner, "")
 		fmt.Println(id)
 		return nil
 	case "undo":
@@ -228,11 +345,51 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 		if err != nil {
 			return err
 		}
+		reloadLiveDesktop(ctx, layout, runner, "")
 		fmt.Println(id)
 		return nil
 	default:
 		return fmt.Errorf("unknown user subcommand %q", args[0])
 	}
+}
+
+func reloadLiveDesktop(ctx context.Context, layout paths.Layout, runner execx.Runner, shellDir string) {
+	cfgEnv := shellDir
+	if cfgEnv == "" {
+		cfgEnv = os.Getenv("QUICKSHELL_CONFIG")
+	}
+	insp := inspect.Inspector{
+		Runner:      runner,
+		DevPathFile: layout.DevPathFile(),
+		ConfigEnv:   cfgEnv,
+	}
+	_, _ = insp.IPC(ctx, "reload")
+	reloadHyprland(ctx, runner)
+}
+
+func reloadHyprland(ctx context.Context, runner execx.Runner) {
+	if os.Getenv("HYPRLAND_INSTANCE_SIGNATURE") == "" {
+		return
+	}
+	if _, err := runner.LookPath("hyprctl"); err != nil {
+		return
+	}
+	_, _ = runner.Run(ctx, "hyprctl", "reload")
+}
+
+func summarizeRecoveryReason(stderrTail string) string {
+	lines := strings.Split(strings.TrimSpace(stderrTail), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			runes := []rune(line)
+			if len(runes) > 160 {
+				line = string(runes[:160])
+			}
+			return "auto-reverted after crash loop: " + line
+		}
+	}
+	return "auto-reverted after crash loop"
 }
 
 func detectShellDir() string {
@@ -266,7 +423,8 @@ Usage:
   knit inspect shot [output.png] [--bar | --region "X,Y WxH"]
   knit theme <light|dark> [wallpaper-path]
   knit dev [shell-dir]
-  knit user <init|status|keep [message]|undo>
+  knit run [shell-dir]
+  knit user <init|status|preview|keep [message]|undo>
   knit version
 `)
 }

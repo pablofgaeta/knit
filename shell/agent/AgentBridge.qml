@@ -24,6 +24,8 @@ IpcHandler {
             promptOpen: ShellState.promptOpen,
             agentConnected: Agent.connected,
             agentBusy: Agent.busy,
+            agentCompletionState: Agent.completionState,
+            agentHasUnreadCompletion: Agent.hasUnreadCompletion,
             focusedWorkspaceId: Compositor.focusedWorkspaceId,
             activeApp: Compositor.activeApp,
             activeTitle: Compositor.activeTitle,

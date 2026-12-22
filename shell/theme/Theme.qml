@@ -195,7 +195,14 @@ Singleton {
     readonly property color accentSoft: isLight
         ? Qt.rgba(0.76, 0.20, 0.24, 0.14)
         : Qt.rgba(0.91, 0.39, 0.42, 0.18)
+    readonly property color success: isLight ? "#236B48" : "#6CC496"
+    readonly property color successSoft: isLight
+        ? Qt.rgba(0.14, 0.42, 0.28, 0.14)
+        : Qt.rgba(0.42, 0.77, 0.59, 0.18)
     readonly property color warning: isLight ? "#945B08" : "#E6B04C"
+    readonly property color warningSoft: isLight
+        ? Qt.rgba(0.58, 0.36, 0.03, 0.14)
+        : Qt.rgba(0.90, 0.69, 0.30, 0.18)
 
     // Layout metrics aligned with Hyprland gaps_out (20px) and rounding (10px)
     readonly property int barHeight: 34

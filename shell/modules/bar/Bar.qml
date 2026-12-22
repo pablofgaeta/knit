@@ -371,6 +371,66 @@ PanelWindow {
                 }
             }
 
+            // Quiet completion pill until the user views Ask Knit (or dismisses it).
+            Item {
+                id: completionPill
+                readonly property bool isError: Agent.completionState === "error"
+                visible: !Agent.busy && Agent.hasUnreadCompletion
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: completionRow.implicitWidth + 14
+                implicitHeight: 24
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radiusSm
+                    color: completionMouse.containsMouse
+                        ? Theme.surfaceHover
+                        : (completionPill.isError ? Theme.warningSoft : Theme.successSoft)
+
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast }
+                    }
+                }
+
+                Row {
+                    id: completionRow
+                    anchors.centerIn: parent
+                    spacing: 5
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: completionPill.isError ? "!" : "✓"
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.textXs
+                        font.weight: Font.DemiBold
+                        color: completionPill.isError ? Theme.warning : Theme.success
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: completionPill.isError ? "Failed" : "Done"
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.textXs
+                        font.weight: Font.Medium
+                        color: completionPill.isError ? Theme.warning : Theme.success
+                    }
+                }
+
+                MouseArea {
+                    id: completionMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: mouse => {
+                        if (mouse.button === Qt.RightButton || mouse.button === Qt.MiddleButton)
+                            Agent.clearCompletion();
+                        else
+                            ShellState.setPromptOpen(true);
+                    }
+                }
+            }
+
             // Quiet preview pill: "Previewing · Keep | Undo".
             Item {
                 visible: !Agent.busy && Theme.previewing
@@ -454,7 +514,7 @@ PanelWindow {
             Divider {
                 anchors.verticalCenter: parent.verticalCenter
                 vertical: true
-                visible: Agent.busy || Theme.previewing
+                visible: Agent.busy || Agent.hasUnreadCompletion || Theme.previewing
             }
 
             Item {

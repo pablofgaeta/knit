@@ -4,15 +4,14 @@
     <br />
     knit
   </h1>
-  <p>A NixOS desktop that's easy to customize without being easy to break.</p>
+  <p>A malleable NixOS desktop with live customization and automatic rollback.</p>
 </div>
 
-Most desktops force a choice: stay locked into rigid defaults so updates don't break things, or tweak everything by hand and risk breaking your setup. `knit` separates the underlying system from your personal layer so you can reshape how your desktop looks and behaves in real time, preview changes safely, and roll back whenever you want.
+`knit` is a NixOS desktop built around a safe runtime for live customization. It works out of the box as a ready-to-use desktop, or drops cleanly into an existing NixOS flake.
 
-You can shape it whichever way fits you best:
+To keep system stability and fast iteration from competing, `knit` splits your desktop into two layers: a reproducible NixOS base and a snapshotted UI overlay. Its core stays immutable so upstream updates apply cleanly alongside your own Nix flake. On top, your personal themes, widgets, and compositor tweaks reload instantly in place without waiting on a rebuild.
 
-- **Describe what you want:** ask the built-in assistant to change colors, add a widget, or rearrange a panel, preview it live, and keep or undo it in one click.
-- **Edit directly:** tweak themes, widgets, and compositor rules in your editor with instant hot-reload and full version history.
+Whether you edit files directly or ask a local coding agent, both follow the same safe workflow. Overlay changes can be previewed live with a one-click keep or undo. If a broken edit crashes the shell, the watchdog rolls back to the last working snapshot automatically.
 
 ## Built With
 

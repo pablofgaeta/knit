@@ -50,11 +50,11 @@ func (a Applier) Apply(ctx context.Context, scheme Scheme, wallpaperOverride str
 	case Light:
 		dconfScheme = "'prefer-light'"
 		wallpaper = a.LightWallpaper
-		hyprEval = `hl.config({ general = { col = { active_border = "rgba(c2343dcc)", inactive_border = "rgba(626e7d44)" } }, decoration = { active_opacity = 0.92, inactive_opacity = 0.84 } })`
+		hyprEval = `hl.config({ general = { col = { active_border = "rgba(3d475499)", inactive_border = "rgba(626e7d33)" } }, decoration = { active_opacity = 0.92, inactive_opacity = 0.84 } })`
 	case Dark:
 		dconfScheme = "'prefer-dark'"
 		wallpaper = a.DarkWallpaper
-		hyprEval = `hl.config({ general = { col = { active_border = "rgba(e8646acc)", inactive_border = "rgba(7a859455)" } }, decoration = { active_opacity = 0.88, inactive_opacity = 0.78 } })`
+		hyprEval = `hl.config({ general = { col = { active_border = "rgba(aeb7c288)", inactive_border = "rgba(7a859433)" } }, decoration = { active_opacity = 0.88, inactive_opacity = 0.78 } })`
 	default:
 		return fmt.Errorf("invalid theme scheme %q: expected light or dark", scheme)
 	}

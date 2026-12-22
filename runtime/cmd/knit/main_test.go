@@ -1,0 +1,282 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/daemon"
+)
+
+func TestPromptTerminalPermissionConcurrentSerialization(t *testing.T) {
+	t.Parallel()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	reader := newLinePromptReader(pr)
+	defer reader.Close()
+	var stderr bytes.Buffer
+	opts := []acp.PermissionOption{
+		{OptionID: "allow-once", Name: "Allow once"},
+		{OptionID: "allow-always", Name: "Allow always"},
+	}
+
+	type result struct {
+		optID     string
+		cancelled bool
+	}
+	results := make(chan result, 2)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := range 2 {
+		go func(idx int) {
+			defer wg.Done()
+			tc := &acp.PermissionToolCall{Title: "tool"}
+			optID, cancelled := promptTerminalPermission(context.Background(), reader, &stderr, tc, opts)
+			results <- result{optID: optID, cancelled: cancelled}
+		}(i)
+	}
+
+	if _, err := io.WriteString(pw, "1\n2\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+
+	wg.Wait()
+	close(results)
+
+	got := make(map[string]bool)
+	for r := range results {
+		if r.cancelled {
+			t.Fatalf("expected non-cancelled result, got cancelled")
+		}
+		got[r.optID] = true
+	}
+	if !got["allow-once"] || !got["allow-always"] {
+		t.Fatalf("expected both options selected, got %v", got)
+	}
+
+	// Each prompt should appear twice without interleaving.
+	if strings.Count(stderr.String(), "Choose option number (or Enter to cancel): ") != 2 {
+		t.Fatalf("expected 2 complete prompts, got stderr:\n%s", stderr.String())
+	}
+}
+
+func TestAskViaDaemonUnblocksOnExternalPermissionResolution(t *testing.T) {
+	t.Parallel()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	stdinR, stdinW := io.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	var stdout, stderr bytes.Buffer
+	serverCmds := make(chan daemon.Command, 4)
+
+	go func() {
+		defer close(serverCmds)
+		r := bufio.NewReader(serverConn)
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var cmd daemon.Command
+		if err := json.Unmarshal(line, &cmd); err == nil {
+			serverCmds <- cmd
+		}
+
+		writeEv := func(ev daemon.Event) {
+			b, _ := json.Marshal(ev)
+			_, _ = serverConn.Write(append(b, '\n'))
+		}
+
+		// Broadcast a permission request, then simulate PromptBar resolving it externally.
+		writeEv(daemon.Event{
+			Type:      "permission_request",
+			RequestID: "perm-1",
+			ToolCall:  &acp.PermissionToolCall{Title: "edit theme"},
+			Options:   []acp.PermissionOption{{OptionID: "allow", Name: "Allow"}},
+		})
+		time.Sleep(25 * time.Millisecond)
+		writeEv(daemon.Event{
+			Type:               "state",
+			Busy:               true,
+			PendingPermissions: nil,
+		})
+		writeEv(daemon.Event{
+			Type: "prompt_done",
+		})
+
+		// Capture any unexpected extra command until client closes.
+		for {
+			extra, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var c daemon.Command
+			if json.Unmarshal(extra, &c) == nil {
+				serverCmds <- c
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := askViaDaemonIO(ctx, clientConn, stdinR, &stdout, &stderr, "make bar taller", nil); err != nil {
+		t.Fatalf("askViaDaemonIO returned error: %v", err)
+	}
+
+	var cmds []daemon.Command
+	for c := range serverCmds {
+		cmds = append(cmds, c)
+	}
+	if len(cmds) != 1 || cmds[0].Type != "prompt" {
+		t.Fatalf("expected only initial prompt command, got %+v", cmds)
+	}
+}
+
+func TestAskViaDaemonCancelDoesNotWritePermission(t *testing.T) {
+	t.Parallel()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	stdinR, stdinW := io.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	var stdout, stderr bytes.Buffer
+	permSent := make(chan struct{})
+	serverCmds := make(chan daemon.Command, 4)
+
+	go func() {
+		defer close(serverCmds)
+		r := bufio.NewReader(serverConn)
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var cmd daemon.Command
+		if json.Unmarshal(line, &cmd) == nil {
+			serverCmds <- cmd
+		}
+
+		evBytes, _ := json.Marshal(daemon.Event{
+			Type:      "permission_request",
+			RequestID: "perm-cancel",
+			ToolCall:  &acp.PermissionToolCall{Title: "run command"},
+			Options:   []acp.PermissionOption{{OptionID: "allow", Name: "Allow"}},
+		})
+		_, _ = serverConn.Write(append(evBytes, '\n'))
+		close(permSent)
+
+		for {
+			extra, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var c daemon.Command
+			if json.Unmarshal(extra, &c) == nil {
+				serverCmds <- c
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-permSent
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+
+	err := askViaDaemonIO(ctx, clientConn, stdinR, &stdout, &stderr, "do work", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	var sawCancel, sawPerm bool
+	for c := range serverCmds {
+		switch c.Type {
+		case "cancel":
+			sawCancel = true
+		case "permission":
+			sawPerm = true
+		}
+	}
+	if !sawCancel {
+		t.Fatalf("expected cancel command to be sent to daemon")
+	}
+	if sawPerm {
+		t.Fatalf("expected no permission command after context cancellation")
+	}
+}
+
+func TestAskViaDaemonConcurrentToolUpdateAndPermissionNoRace(t *testing.T) {
+	t.Parallel()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	stdinR, stdinW := io.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	var stdout, stderr bytes.Buffer
+
+	go func() {
+		r := bufio.NewReader(serverConn)
+		_, _ = r.ReadBytes('\n') // initial prompt
+
+		writeEv := func(ev daemon.Event) {
+			b, _ := json.Marshal(ev)
+			_, _ = serverConn.Write(append(b, '\n'))
+		}
+
+		// Trigger permission prompt (writes to stderr on permission goroutine)
+		// concurrently with tool_call updates (writes to stderr on main loop).
+		writeEv(daemon.Event{
+			Type:      "permission_request",
+			RequestID: "perm-race",
+			ToolCall:  &acp.PermissionToolCall{Title: "edit file"},
+			Options:   []acp.PermissionOption{{OptionID: "allow", Name: "Allow"}},
+		})
+		for range 5 {
+			writeEv(daemon.Event{
+				Type: "update",
+				Update: &acp.SessionUpdate{
+					Kind:  "tool_call",
+					Title: "reading theme.qml",
+				},
+			})
+		}
+		writeEv(daemon.Event{Type: "state", Busy: true})
+		writeEv(daemon.Event{Type: "prompt_done"})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := askViaDaemonIO(ctx, clientConn, stdinR, &stdout, &stderr, "check theme", nil); err != nil {
+		t.Fatalf("askViaDaemonIO returned error: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "[tool] reading theme.qml") {
+		t.Fatalf("expected tool_call output in stderr, got %q", stderr.String())
+	}
+}

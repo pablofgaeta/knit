@@ -59,9 +59,10 @@ type history struct {
 
 // Store manages the draft -> atomic active snapshot user overlay.
 type Store struct {
-	Layout paths.Layout
-	Runner execx.Runner
-	Now    func() time.Time
+	Layout  paths.Layout
+	Runner  execx.Runner
+	Now     func() time.Time
+	Context *ContextSpec
 }
 
 func (s Store) now() time.Time {
@@ -108,6 +109,7 @@ func (s Store) Init(ctx context.Context) (Status, error) {
 			filepath.Join(draft, "widgets"),
 			filepath.Join(draft, "themes"),
 			filepath.Join(draft, "overrides"),
+			filepath.Join(draft, "compositor"),
 			s.Layout.SnapshotsDir(),
 		}
 		if s.Layout.StateDir != "" {
@@ -123,6 +125,15 @@ func (s Store) Init(ctx context.Context) (Status, error) {
 		prefsPath := filepath.Join(draft, "prefs.json")
 		if _, err := os.Stat(prefsPath); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(prefsPath, []byte(defaultPrefsJSON), 0o644); err != nil {
+				return err
+			}
+		}
+
+		if err := ensureGitignoreEntry(filepath.Join(draft, ".gitignore"), coreAgentsFile); err != nil {
+			return err
+		}
+		if s.Context != nil {
+			if err := s.syncContextLocked(*s.Context); err != nil {
 				return err
 			}
 		}
@@ -302,6 +313,9 @@ func (s Store) Undo(_ context.Context) (string, error) {
 			if err := syncDraftFromSnapshot(targetDir, s.Layout.DraftDir(), s.Layout.DataDir); err != nil {
 				return err
 			}
+			if err := ensureGitignoreEntry(filepath.Join(s.Layout.DraftDir(), ".gitignore"), coreAgentsFile); err != nil {
+				return err
+			}
 			if err := s.writeOverlayStatus(OverlayStatus{
 				Previewing:     false,
 				ActiveSnapshot: targetID,
@@ -323,6 +337,9 @@ func (s Store) Undo(_ context.Context) (string, error) {
 		}
 
 		if err := syncDraftFromSnapshot(prevDir, s.Layout.DraftDir(), s.Layout.DataDir); err != nil {
+			return err
+		}
+		if err := ensureGitignoreEntry(filepath.Join(s.Layout.DraftDir(), ".gitignore"), coreAgentsFile); err != nil {
 			return err
 		}
 		if err := atomicSymlink(prevDir, s.Layout.ActiveLink()); err != nil {
@@ -647,7 +664,16 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		if rel == ".jj" || rel == ".git" {
-			return filepath.SkipDir
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if rel == coreAgentsFile {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		target := filepath.Join(dst, rel)
 		typ := d.Type()
@@ -733,7 +759,7 @@ func syncDraftFromSnapshot(snapshotDir, draftDir, dataDir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name() == ".jj" || entry.Name() == ".git" {
+		if entry.Name() == ".jj" || entry.Name() == ".git" || entry.Name() == coreAgentsFile {
 			continue
 		}
 		p := filepath.Join(draftDir, entry.Name())

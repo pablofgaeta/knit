@@ -46,8 +46,8 @@ func TestApplyLightUpdatesPortalWallpaperAndBorders(t *testing.T) {
 		"dconf write /org/gnome/desktop/interface/color-scheme 'prefer-light'",
 		"hyprctl hyprpaper wallpaper DP-3,/wallpapers/day.jpg,cover",
 		"hyprctl hyprpaper wallpaper HDMI-A-1,/wallpapers/day.jpg,cover",
-		`active_border = "rgba(c2343dcc)"`,
-		`inactive_border = "rgba(626e7d44)"`,
+		`active_border = "rgba(3d475499)"`,
+		`inactive_border = "rgba(626e7d33)"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected command %q in:\n%s", want, joined)
@@ -74,8 +74,8 @@ func TestApplyDarkUpdatesPortalWallpaperAndBorders(t *testing.T) {
 	for _, want := range []string{
 		"dconf write /org/gnome/desktop/interface/color-scheme 'prefer-dark'",
 		"hyprctl hyprpaper wallpaper DP-3,/wallpapers/night.jpg,cover",
-		`active_border = "rgba(e8646acc)"`,
-		`inactive_border = "rgba(7a859455)"`,
+		`active_border = "rgba(aeb7c288)"`,
+		`inactive_border = "rgba(7a859433)"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected command %q in:\n%s", want, joined)

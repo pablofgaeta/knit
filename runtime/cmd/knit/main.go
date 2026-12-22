@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/config"
 	"github.com/pablofgaeta/knit/runtime/internal/daemon"
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 	"github.com/pablofgaeta/knit/runtime/internal/inspect"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
+	"github.com/pablofgaeta/knit/runtime/internal/policy"
 	"github.com/pablofgaeta/knit/runtime/internal/theme"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 	"github.com/pablofgaeta/knit/runtime/internal/watchdog"
@@ -90,8 +92,11 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 		return errors.New("usage: knit inspect <state|ipc|shot> ...")
 	}
 
+	cfg := config.Load(layout.DefaultsFile())
 	insp := inspect.Inspector{
 		Runner:      runner,
+		Compositor:  cfg.Compositor,
+		Shell:       cfg.Shell,
 		DevPathFile: layout.DevPathFile(),
 		ConfigEnv:   os.Getenv("QUICKSHELL_CONFIG"),
 	}
@@ -117,7 +122,10 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 		return nil
 
 	case "shot":
-		var opts inspect.ShotOptions
+		var (
+			opts      inspect.ShotOptions
+			hasOutput bool
+		)
 		for i := 1; i < len(args); i++ {
 			switch args[i] {
 			case "--bar":
@@ -129,6 +137,13 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 				i++
 				opts.Region = args[i]
 			default:
+				if strings.HasPrefix(args[i], "-") {
+					return fmt.Errorf("unknown shot flag %q", args[i])
+				}
+				if hasOutput {
+					return fmt.Errorf("unexpected extra shot argument %q", args[i])
+				}
+				hasOutput = true
 				opts.OutputPath = args[i]
 			}
 		}
@@ -145,30 +160,67 @@ func runInspect(ctx context.Context, layout paths.Layout, runner execx.Runner, a
 }
 
 func runTheme(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: knit theme <light|dark> [wallpaper-path]")
+	osOnly := false
+	pos := make([]string, 0, len(args))
+	for _, arg := range args {
+		switch {
+		case arg == "--os-only":
+			osOnly = true
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown theme flag %q", arg)
+		default:
+			pos = append(pos, arg)
+		}
+	}
+	if len(pos) < 1 || len(pos) > 2 {
+		return errors.New("usage: knit theme [--os-only] <light|dark> [wallpaper-path]")
+	}
+	scheme := theme.Scheme(pos[0])
+	if scheme != theme.Light && scheme != theme.Dark {
+		return fmt.Errorf("invalid theme scheme %q: expected light or dark", pos[0])
 	}
 	wallpaper := ""
-	if len(args) >= 2 {
-		wallpaper = args[1]
+	if len(pos) == 2 {
+		wallpaper = pos[1]
 	}
 
-	defaults := theme.LoadDefaults(layout.DefaultsFile())
+	cfg := config.Load(layout.DefaultsFile())
+	return applyTheme(ctx, layout, runner, cfg, scheme, wallpaper, osOnly)
+}
+
+func applyTheme(ctx context.Context, layout paths.Layout, runner execx.Runner, cfg config.Config, scheme theme.Scheme, wallpaper string, osOnly bool) error {
+	if !osOnly && cfg.Shell != config.ShellNone {
+		insp := inspect.Inspector{
+			Runner:      runner,
+			Compositor:  cfg.Compositor,
+			Shell:       cfg.Shell,
+			DevPathFile: layout.DevPathFile(),
+			ConfigEnv:   os.Getenv("QUICKSHELL_CONFIG"),
+		}
+		if wallpaper != "" {
+			_, _ = insp.IPC(ctx, "setWallpaper", string(scheme), wallpaper)
+		}
+		if out, err := insp.IPC(ctx, "setTheme", string(scheme)); err == nil && !strings.Contains(out, `"error"`) {
+			return nil
+		}
+	}
+
 	lightWP := os.Getenv("KNIT_LIGHT_WALLPAPER")
 	if lightWP == "" {
-		lightWP = defaults.LightWallpaper
+		lightWP = cfg.LightWallpaper
 	}
 	darkWP := os.Getenv("KNIT_DARK_WALLPAPER")
 	if darkWP == "" {
-		darkWP = defaults.DarkWallpaper
+		darkWP = cfg.DarkWallpaper
 	}
 
 	applier := theme.Applier{
 		Runner:         runner,
+		Compositor:     cfg.Compositor,
 		LightWallpaper: lightWP,
 		DarkWallpaper:  darkWP,
 	}
-	return applier.Apply(ctx, theme.Scheme(args[0]), wallpaper)
+	return applier.Apply(ctx, scheme, wallpaper)
 }
 
 func runDev(layout paths.Layout, args []string) error {
@@ -191,11 +243,11 @@ func runDev(layout paths.Layout, args []string) error {
 	}
 	_ = os.MkdirAll(layout.StateDir, 0o755)
 
-	wasActive := exec.Command("systemctl", "--user", "is-active", "--quiet", "quickshell.service").Run() == nil
-	if wasActive {
-		_ = exec.Command("systemctl", "--user", "stop", "quickshell.service").Run()
+	activeService := detectActiveUserService()
+	if activeService != "" {
+		_ = exec.Command("systemctl", "--user", "stop", activeService).Run()
 		defer func() {
-			_ = exec.Command("systemctl", "--user", "start", "quickshell.service").Run()
+			_ = exec.Command("systemctl", "--user", "start", activeService).Run()
 		}()
 	}
 
@@ -248,13 +300,6 @@ func runDev(layout paths.Layout, args []string) error {
 }
 
 func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
-	_ = os.MkdirAll(layout.StateDir, 0o755)
-
-	store := userstore.Store{Layout: layout, Runner: runner}
-	if _, initErr := store.Init(ctx); initErr != nil {
-		fmt.Fprintf(os.Stderr, "knit: warning: failed to initialize user store: %v\n", initErr)
-	}
-
 	shellDir := ""
 	if len(args) > 0 {
 		absDir, err := filepath.Abs(args[0])
@@ -265,11 +310,40 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 			return fmt.Errorf("shell.qml not found in %s", absDir)
 		}
 		shellDir = absDir
+	}
+
+	cfg := config.Load(layout.DefaultsFile())
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	return runSupervisorWith(sigCtx, layout, runner, cfg, shellDir)
+}
+
+func runSupervisorWith(ctx context.Context, layout paths.Layout, runner execx.Runner, cfg config.Config, shellDir string) error {
+	_ = os.MkdirAll(layout.StateDir, 0o755)
+	if shellDir != "" {
+		cfg.Shell = config.ShellQuickshell
+	}
+
+	contextSpec := buildContextSpec(layout, cfg, shellDir)
+	store := userstore.Store{
+		Layout:  layout,
+		Runner:  runner,
+		Context: &contextSpec,
+	}
+	if _, initErr := store.Init(ctx); initErr != nil {
+		fmt.Fprintf(os.Stderr, "knit: warning: failed to initialize user store: %v\n", initErr)
+		if syncErr := store.SyncContext(contextSpec); syncErr != nil {
+			fmt.Fprintf(os.Stderr, "knit: warning: failed to sync draft/AGENTS.md: %v\n", syncErr)
+		}
+	}
+
+	if shellDir != "" {
 		if err := paths.EnsurePrivateDir(layout.RuntimeDir); err != nil {
 			return err
 		}
 		devFile := layout.DevPathFile()
-		if err := os.WriteFile(devFile, []byte(absDir), 0o600); err != nil {
+		if err := os.WriteFile(devFile, []byte(shellDir), 0o600); err != nil {
 			return err
 		}
 		defer func() {
@@ -277,19 +351,31 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 		}()
 	}
 
-	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	eval := policy.NewEvaluator(policy.Config{
+		Mode:      cfg.Agent.ApprovalPolicy,
+		DraftDir:  layout.DraftDir(),
+		FlakePath: contextSpec.FlakePath,
+		ShellDir:  contextSpec.ShellDir,
+	})
 
 	srv := daemon.NewServer(daemon.Config{
-		SocketPath: layout.SocketFile(),
-		WorkDir:    layout.DraftDir(),
-		AuthMethod: os.Getenv("KNIT_AGENT_AUTH_METHOD"),
-		Overlay:    store,
-		OnOverlayChanged: func(c context.Context) {
-			reloadLiveDesktop(c, layout, runner, shellDir)
+		SocketPath:             layout.SocketFile(),
+		WorkDir:                layout.DraftDir(),
+		AuthMethod:             os.Getenv("KNIT_AGENT_AUTH_METHOD"),
+		AgentCommand:           cfg.EffectiveAgentCommand(os.Getenv("KNIT_AGENT_CMD")),
+		SessionMode:            cfg.EffectiveSessionMode(os.Getenv("KNIT_AGENT_MODE")),
+		AgentModel:             cfg.EffectiveAgentModel(os.Getenv("KNIT_AGENT_MODEL")),
+		Policy:                 eval,
+		AutoPreview:            cfg.AutoPreviewEnabled(),
+		DigestFn:               store.Digest,
+		ActiveDigestFn:         store.ActiveDigest,
+		LatestSnapshotDigestFn: store.LatestSnapshotDigest,
+		Overlay:                store,
+		OnOverlayChanged: func(c context.Context, ch userstore.OverlayChanges) {
+			reloadLiveDesktop(c, layout, runner, cfg, shellDir, ch)
 		},
 	})
-	daemonCtx, cancelDaemon := context.WithCancel(sigCtx)
+	daemonCtx, cancelDaemon := context.WithCancel(ctx)
 	defer cancelDaemon()
 	daemonDone := make(chan error, 1)
 	go func() {
@@ -300,6 +386,10 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 		}
 		daemonDone <- nil
 	}()
+
+	if cfg.Shell == config.ShellNone && shellDir == "" {
+		return <-daemonDone
+	}
 
 	sup := watchdog.Supervisor{
 		ShellDir:   shellDir,
@@ -312,7 +402,9 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 			if err != nil {
 				return "", err
 			}
-			reloadHyprland(recCtx, runner)
+			if cfg.Compositor != config.CompositorNone {
+				reloadHyprland(recCtx, runner)
+			}
 			return fmt.Sprintf("%s -> %s", res.Action, res.RestoredSnapshot), nil
 		},
 		OnEvent: func(ev watchdog.Event) {
@@ -330,7 +422,7 @@ func runSupervisor(ctx context.Context, layout paths.Layout, runner execx.Runner
 		},
 	}
 
-	err := sup.Run(sigCtx)
+	err := sup.Run(ctx)
 	cancelDaemon()
 	<-daemonDone
 	if errors.Is(err, watchdog.ErrCrashLoop) {
@@ -546,11 +638,20 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 	pendingPerms := make(map[string]context.CancelFunc)
 	var permWG sync.WaitGroup
 	permSeq := 0
+	var (
+		pendingAuthID     string
+		pendingAuthCancel context.CancelFunc
+	)
 
 	cancelAllPerms := func() {
 		for id, cancelFn := range pendingPerms {
 			cancelFn()
 			delete(pendingPerms, id)
+		}
+		if pendingAuthCancel != nil {
+			pendingAuthCancel()
+			pendingAuthCancel = nil
+			pendingAuthID = ""
 		}
 	}
 
@@ -614,6 +715,38 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 						delete(pendingPerms, id)
 					}
 				}
+				if pendingAuthCancel != nil {
+					if ev.PendingAuth == nil || (pendingAuthID != "" && ev.PendingAuth.RequestID != pendingAuthID) {
+						pendingAuthCancel()
+						pendingAuthCancel = nil
+						pendingAuthID = ""
+					}
+				}
+
+			case "auth_request":
+				if pendingAuthCancel != nil && pendingAuthID == ev.RequestID {
+					continue
+				}
+				if pendingAuthCancel != nil {
+					pendingAuthCancel()
+				}
+				aCtx, aCancel := context.WithCancel(ctx)
+				pendingAuthCancel = aCancel
+				pendingAuthID = ev.RequestID
+				permWG.Add(1)
+				go func(aCtx context.Context, ev daemon.Event) {
+					defer permWG.Done()
+					methodID, cancelled := promptTerminalAuth(aCtx, promptReader, stderr, ev.AgentName, ev.AuthMethods)
+					if aCtx.Err() != nil || ctx.Err() != nil {
+						return
+					}
+					_ = writeCmd(daemon.Command{
+						Type:      "auth",
+						RequestID: ev.RequestID,
+						MethodID:  methodID,
+						Cancelled: cancelled,
+					}, 500*time.Millisecond)
+				}(aCtx, ev)
 
 			case "permission_request":
 				key := ev.RequestID
@@ -641,6 +774,18 @@ func askViaDaemonIO(ctx context.Context, conn net.Conn, stdin io.Reader, stdout,
 						Cancelled: cancelled,
 					}, 500*time.Millisecond)
 				}(pCtx, ev)
+
+			case "auth_status":
+				switch ev.Kind {
+				case "authenticating":
+					if ev.AuthName != "" {
+						fmt.Fprintf(stderr, "[auth] Sign in (%s) in your browser...\n", ev.AuthName)
+					} else {
+						fmt.Fprintln(stderr, "[auth] Sign in in your browser...")
+					}
+				case "done":
+					fmt.Fprintln(stderr, "[auth] Signed in.")
+				}
 
 			case "prompt_done":
 				fmt.Fprintln(stdout)
@@ -674,7 +819,27 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 		blocks = append(blocks, blk)
 	}
 
-	tr, err := acp.StartStdio(acp.DefaultCommand(), workDir, os.Stderr)
+	cfg := config.Load(layout.DefaultsFile())
+	contextSpec := buildContextSpec(layout, cfg, "")
+	inDraftDir := filepath.Clean(workDir) == filepath.Clean(layout.DraftDir())
+	eval := newDirectACPEvaluator(cfg, layout, contextSpec, inDraftDir)
+	runner := execx.OSRunner{}
+	store := userstore.Store{Layout: layout, Runner: runner, Context: &contextSpec}
+	var (
+		beforeDigest userstore.TreeDigest
+		beforeOK     bool
+	)
+	if inDraftDir {
+		_ = store.SyncContext(contextSpec)
+		if cfg.AutoPreviewEnabled() {
+			if d, dErr := store.Digest(); dErr == nil {
+				beforeDigest = d
+				beforeOK = true
+			}
+		}
+	}
+
+	tr, err := acp.StartStdio(cfg.EffectiveAgentCommand(os.Getenv("KNIT_AGENT_CMD")), workDir, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -688,6 +853,9 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 			printSessionUpdate(os.Stdout, safeStderr, &u)
 		},
 		OnPermission: func(pCtx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
+			if dec := eval.Evaluate(req); dec.Allow {
+				return acp.SelectPermission(dec.OptionID), nil
+			}
 			reqCtx, cancel := context.WithCancel(pCtx)
 			stop := context.AfterFunc(ctx, cancel)
 			defer func() {
@@ -716,13 +884,37 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 	if err != nil {
 		var rpcErr *acp.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == acp.ErrAuthRequiredCode && len(initRes.AuthMethods) > 0 {
-			methodID := os.Getenv("KNIT_AGENT_AUTH_METHOD")
-			if methodID == "" {
-				methodID = initRes.AuthMethods[0].ID
+			var method acp.AuthMethod
+			if pref := strings.TrimSpace(os.Getenv("KNIT_AGENT_AUTH_METHOD")); pref != "" {
+				method = acp.AuthMethod{ID: pref, Name: pref}
+				for _, m := range initRes.AuthMethods {
+					if strings.EqualFold(m.ID, pref) {
+						method = m
+						break
+					}
+				}
+			} else {
+				methodID, cancelled := promptTerminalAuth(ctx, promptReader, safeStderr, initRes.AgentInfo.Name, initRes.AuthMethods)
+				if cancelled || methodID == "" {
+					return errors.New("sign-in cancelled")
+				}
+				method = acp.AuthMethod{ID: methodID, Name: methodID}
+				for _, m := range initRes.AuthMethods {
+					if strings.EqualFold(m.ID, methodID) {
+						method = m
+						break
+					}
+				}
 			}
-			if authErr := client.Authenticate(ctx, methodID); authErr != nil {
-				return fmt.Errorf("authenticate (%s): %w", methodID, authErr)
+			if method.Name != "" {
+				fmt.Fprintf(safeStderr, "[auth] Sign in (%s) in your browser...\n", method.Name)
+			} else {
+				fmt.Fprintln(safeStderr, "[auth] Sign in in your browser...")
 			}
+			if authErr := client.Authenticate(ctx, method.ID); authErr != nil {
+				return fmt.Errorf("authenticate (%s): %w", method.ID, authErr)
+			}
+			fmt.Fprintln(safeStderr, "[auth] Signed in.")
 			sess, err = client.NewSession(ctx, acp.NewSessionParams{CWD: workDir})
 		}
 	}
@@ -730,10 +922,44 @@ func askDirectACP(ctx context.Context, layout paths.Layout, text string, images 
 		return err
 	}
 
-	_, err = client.Prompt(ctx, acp.PromptParams{
+	if mode := cfg.EffectiveSessionMode(os.Getenv("KNIT_AGENT_MODE")); mode != "" {
+		if mErr := client.ApplyPreferredMode(ctx, sess, mode); mErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			fmt.Fprintf(os.Stderr, "knit: acp session/set_mode (%s): %v\n", mode, mErr)
+		}
+	}
+	if model := cfg.EffectiveAgentModel(os.Getenv("KNIT_AGENT_MODEL")); model != "" {
+		if mErr := client.ApplyPreferredModel(ctx, sess, model); mErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			fmt.Fprintf(os.Stderr, "knit: acp session/set_model (%s): %v\n", model, mErr)
+		}
+	}
+
+	res, err := client.Prompt(ctx, acp.PromptParams{
 		SessionID: sess.SessionID,
 		Prompt:    blocks,
 	})
+	if err == nil && ctx.Err() == nil && beforeOK && res.StopReason != "cancelled" {
+		if afterDigest, dErr := store.Digest(); dErr == nil {
+			if diff := userstore.DiffDigests(beforeDigest, afterDigest); diff.Any() {
+				previewOK := false
+				if st, stErr := store.Status(); stErr == nil {
+					if st.Previewing {
+						previewOK = true
+					} else if _, pErr := store.Preview(ctx); pErr == nil {
+						previewOK = true
+					}
+				}
+				if previewOK {
+					reloadLiveDesktop(ctx, layout, runner, cfg, "", diff)
+				}
+			}
+		}
+	}
 	fmt.Println()
 	return err
 }
@@ -766,7 +992,18 @@ func promptTerminalPermission(ctx context.Context, pr *linePromptReader, stderr 
 	if tc != nil && tc.Title != "" {
 		title = tc.Title
 	}
-	fmt.Fprintf(stderr, "\nknit: permission requested for %s\n", title)
+	if tc != nil && tc.Kind != "" {
+		fmt.Fprintf(stderr, "\nknit: permission requested [%s] for %s\n", tc.Kind, title)
+	} else {
+		fmt.Fprintf(stderr, "\nknit: permission requested for %s\n", title)
+	}
+	if tc != nil && len(tc.Locations) > 0 {
+		for _, loc := range tc.Locations {
+			if loc.Path != "" {
+				fmt.Fprintf(stderr, "  path: %s\n", loc.Path)
+			}
+		}
+	}
 	for i, opt := range options {
 		fmt.Fprintf(stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.OptionID)
 	}
@@ -788,11 +1025,50 @@ func promptTerminalPermission(ctx context.Context, pr *linePromptReader, stderr 
 	return "", true
 }
 
+func promptTerminalAuth(ctx context.Context, pr *linePromptReader, stderr io.Writer, agentName string, methods []acp.AuthMethod) (string, bool) {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return "", true
+	}
+
+	name := strings.TrimSpace(agentName)
+	if name == "" {
+		name = "knit"
+	}
+	fmt.Fprintf(stderr, "\nknit: sign-in required for %s\n", name)
+	for i, m := range methods {
+		if m.Description != "" {
+			fmt.Fprintf(stderr, "  [%d] %s — %s\n", i+1, m.Name, m.Description)
+		} else {
+			fmt.Fprintf(stderr, "  [%d] %s (%s)\n", i+1, m.Name, m.ID)
+		}
+	}
+	fmt.Fprintf(stderr, "Choose sign-in option number (or Enter to cancel): ")
+
+	line, err := pr.readLine(ctx)
+	if err != nil {
+		return "", true
+	}
+	choice := strings.TrimSpace(line)
+	if choice == "" {
+		return "", true
+	}
+	idx, err := strconv.Atoi(choice)
+	if err == nil && idx >= 1 && idx <= len(methods) {
+		return methods[idx-1].ID, false
+	}
+	return "", true
+}
+
 func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: knit user <init|status|preview|keep [message]|undo>")
 	}
-	store := userstore.Store{Layout: layout, Runner: runner}
+	cfg := config.Load(layout.DefaultsFile())
+	contextSpec := buildContextSpec(layout, cfg, "")
+	store := userstore.Store{Layout: layout, Runner: runner, Context: &contextSpec}
 
 	switch args[0] {
 	case "init":
@@ -808,27 +1084,36 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 		}
 		return printJSON(st)
 	case "preview":
+		before, bErr := store.ActiveDigest()
+		wasPreviewing := false
+		statusOK := false
+		if cur, stErr := store.Status(); stErr == nil {
+			wasPreviewing = cur.Previewing
+			statusOK = true
+		}
 		st, err := store.Preview(ctx)
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner, "")
+		reloadUserOverlayTransition(ctx, layout, runner, cfg, store, "preview", wasPreviewing, statusOK, before, bErr)
 		return printJSON(st)
 	case "keep":
+		before, bErr := store.ActiveDigest()
 		msg := strings.Join(args[1:], " ")
 		id, err := store.Keep(ctx, msg)
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner, "")
+		reloadUserOverlayTransition(ctx, layout, runner, cfg, store, "keep", false, true, before, bErr)
 		fmt.Println(id)
 		return nil
 	case "undo":
+		before, bErr := store.ActiveDigest()
 		id, err := store.Undo(ctx)
 		if err != nil {
 			return err
 		}
-		reloadLiveDesktop(ctx, layout, runner, "")
+		reloadUserOverlayTransition(ctx, layout, runner, cfg, store, "undo", false, true, before, bErr)
 		fmt.Println(id)
 		return nil
 	default:
@@ -836,18 +1121,102 @@ func runUser(ctx context.Context, layout paths.Layout, runner execx.Runner, args
 	}
 }
 
-func reloadLiveDesktop(ctx context.Context, layout paths.Layout, runner execx.Runner, shellDir string) {
-	cfgEnv := shellDir
-	if cfgEnv == "" {
-		cfgEnv = os.Getenv("QUICKSHELL_CONFIG")
+func reloadUserOverlayTransition(ctx context.Context, layout paths.Layout, runner execx.Runner, cfg config.Config, store userstore.Store, action string, wasPreviewing bool, statusOK bool, before userstore.TreeDigest, beforeErr error) {
+	if beforeErr == nil && (action != "preview" || statusOK) {
+		if after, afterErr := store.ActiveDigest(); afterErr == nil {
+			base := before
+			canDiff := true
+			if action == "preview" && wasPreviewing {
+				if snap, sErr := store.LatestSnapshotDigest(); sErr == nil {
+					base = snap
+				} else {
+					canDiff = false
+				}
+			}
+			if canDiff {
+				diff := userstore.DiffDigests(base, after)
+				// Every CLI overlay transition updates overlay-status.json, so always
+				// refresh shell overlay metadata without forcing widget or full QML reloads.
+				diff.Prefs = true
+				reloadLiveDesktop(ctx, layout, runner, cfg, "", diff)
+				return
+			}
+		}
 	}
-	insp := inspect.Inspector{
-		Runner:      runner,
-		DevPathFile: layout.DevPathFile(),
-		ConfigEnv:   cfgEnv,
+	reloadLiveDesktop(ctx, layout, runner, cfg, "", userstore.FullReloadChanges())
+}
+
+func newDirectACPEvaluator(cfg config.Config, layout paths.Layout, contextSpec userstore.ContextSpec, inDraftDir bool) *policy.Evaluator {
+	mode := cfg.Agent.ApprovalPolicy
+	if !inDraftDir {
+		mode = config.PolicyAsk
 	}
-	_, _ = insp.IPC(ctx, "reload")
-	reloadHyprland(ctx, runner)
+	return policy.NewEvaluator(policy.Config{
+		Mode:      mode,
+		DraftDir:  layout.DraftDir(),
+		FlakePath: contextSpec.FlakePath,
+		ShellDir:  contextSpec.ShellDir,
+	})
+}
+
+func buildContextSpec(layout paths.Layout, cfg config.Config, shellDir string) userstore.ContextSpec {
+	homeDir, _ := os.UserHomeDir()
+	resolvedShell := ""
+	if cfg.Shell != config.ShellNone {
+		resolvedShell = shellDir
+		if resolvedShell == "" {
+			resolvedShell = os.Getenv("QUICKSHELL_CONFIG")
+		}
+		if resolvedShell == "" && layout.ConfigDir != "" {
+			candidate := filepath.Join(filepath.Dir(layout.ConfigDir), "quickshell")
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				resolvedShell = candidate
+			}
+		}
+	}
+	return userstore.ContextSpec{
+		Compositor: cfg.Compositor,
+		Shell:      cfg.Shell,
+		FlakePath:  cfg.EffectiveFlakePath(homeDir, nil),
+		ShellDir:   resolvedShell,
+		DraftDir:   layout.DraftDir(),
+	}
+}
+
+func detectActiveUserService() string {
+	for _, svc := range []string{"knit.service", "quickshell.service"} {
+		if exec.Command("systemctl", "--user", "is-active", "--quiet", svc).Run() == nil {
+			return svc
+		}
+	}
+	return ""
+}
+
+func reloadLiveDesktop(ctx context.Context, layout paths.Layout, runner execx.Runner, cfg config.Config, shellDir string, changes userstore.OverlayChanges) {
+	if cfg.Shell != config.ShellNone {
+		cfgEnv := shellDir
+		if cfgEnv == "" {
+			cfgEnv = os.Getenv("QUICKSHELL_CONFIG")
+		}
+		insp := inspect.Inspector{
+			Runner:      runner,
+			Compositor:  cfg.Compositor,
+			Shell:       cfg.Shell,
+			DevPathFile: layout.DevPathFile(),
+			ConfigEnv:   cfgEnv,
+		}
+		switch {
+		case changes.Overrides || changes.Other:
+			_, _ = insp.IPC(ctx, "reload")
+		case changes.Widgets:
+			_, _ = insp.IPC(ctx, "reloadWidgets")
+		case changes.Prefs:
+			_, _ = insp.IPC(ctx, "reloadOverlay")
+		}
+	}
+	if cfg.Compositor != config.CompositorNone && changes.Compositor {
+		reloadHyprland(ctx, runner)
+	}
 }
 
 func reloadHyprland(ctx context.Context, runner execx.Runner) {
@@ -904,7 +1273,7 @@ Usage:
   knit inspect state
   knit inspect ipc <method> [args...]
   knit inspect shot [output.png] [--bar | --region "X,Y WxH"]
-  knit theme <light|dark> [wallpaper-path]
+  knit theme [--os-only] <light|dark> [wallpaper-path]
   knit dev [shell-dir]
   knit run [shell-dir]
   knit ask [--image <path>]... <prompt>

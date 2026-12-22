@@ -7,12 +7,17 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/paths"
+	"github.com/pablofgaeta/knit/runtime/internal/policy"
+	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 )
 
 type pipeTransport struct {
@@ -385,7 +390,7 @@ func TestServeAutoAuthenticatesOnAuthRequired(t *testing.T) {
 		_, _ = srv.read()
 	})
 
-	sock := startTestServer(t, Config{AgentFactory: factory})
+	sock := startTestServer(t, Config{AuthMethod: "oauth-personal", AgentFactory: factory})
 
 	conn, r := dialUnix(t, sock)
 	defer conn.Close()
@@ -439,5 +444,701 @@ func TestServeWatchdogEventBroadcastAndSlowClientDoesNotBlock(t *testing.T) {
 
 	if lastWatchdog.Type != "watchdog" || lastWatchdog.Kind != "recovered" || lastWatchdog.Recovery != "reverted-preview -> snap-1" {
 		t.Fatalf("unexpected watchdog event: %+v", lastWatchdog)
+	}
+}
+
+func TestServePolicyAutoApprovesDraftAndPromptsExternal(t *testing.T) {
+	root := t.TempDir()
+	draftDir := filepath.Join(root, "draft")
+	flakeDir := filepath.Join(root, "nixfiles")
+	if err := os.MkdirAll(draftDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(flakeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_pol"}})
+
+		promptReq, _ := srv.read()
+
+		// 1. In-draft edit should be auto-approved without broadcasting permission_request.
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      101,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess_pol",
+				"toolCall": map[string]any{
+					"toolCallId": "tc_draft",
+					"title":      "Edit prefs",
+					"kind":       "edit",
+					"locations":  []map[string]any{{"path": filepath.Join(draftDir, "prefs.json")}},
+				},
+				"options": []map[string]any{
+					{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+					{"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+				},
+			},
+		})
+		resp1, ok := srv.read()
+		if !ok {
+			return
+		}
+		var permResp1 acp.PermissionResponse
+		_ = json.Unmarshal(resp1.Result, &permResp1)
+		if permResp1.Outcome.Outcome != "selected" || permResp1.Outcome.OptionID != "once" {
+			t.Errorf("expected auto-approved allow_once, got %+v", permResp1)
+		}
+
+		// 2. flakePath edit must still prompt the user interactively.
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      102,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "sess_pol",
+				"toolCall": map[string]any{
+					"toolCallId": "tc_flake",
+					"title":      "Edit flake.nix",
+					"kind":       "edit",
+					"locations":  []map[string]any{{"path": filepath.Join(flakeDir, "flake.nix")}},
+				},
+				"options": []map[string]any{
+					{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+				},
+			},
+		})
+		_, _ = srv.read()
+
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(promptReq.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		_, _ = srv.read()
+	})
+
+	eval := policy.NewEvaluator(policy.Config{
+		Mode:      "draft",
+		DraftDir:  draftDir,
+		FlakePath: flakeDir,
+	})
+	sock := startTestServer(t, Config{
+		WorkDir:      draftDir,
+		AgentFactory: factory,
+		Policy:       eval,
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Edit both"})
+
+	var prompted []string
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "permission_request" {
+			prompted = append(prompted, ev.ToolCall.ToolCallID)
+			sendCmd(t, conn, Command{Type: "permission", RequestID: ev.RequestID, OptionID: "once"})
+		}
+		if ev.Type == "prompt_done" {
+			break
+		}
+	}
+	if len(prompted) != 1 || prompted[0] != "tc_flake" {
+		t.Fatalf("expected only tc_flake to prompt user, got %v", prompted)
+	}
+}
+
+func TestServeAutoPreviewTriggersBeforePromptDoneWithSelectiveChanges(t *testing.T) {
+	root := t.TempDir()
+	layout := paths.Layout{
+		DataDir:    filepath.Join(root, "data"),
+		StateDir:   filepath.Join(root, "state"),
+		RuntimeDir: filepath.Join(root, "run"),
+	}
+	store := userstore.Store{Layout: layout}
+	if _, err := store.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu            sync.Mutex
+		reloadHistory []userstore.OverlayChanges
+		turnNumber    int
+	)
+
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_prev"}})
+
+		for {
+			promptReq, ok := srv.read()
+			if !ok {
+				return
+			}
+			turnNumber++
+			switch turnNumber {
+			case 1:
+				// Read-only turn: no draft edits -> no preview or reload.
+			case 2:
+				// Widget edit turn: should auto-preview and emit Widgets-only change.
+				_ = os.WriteFile(filepath.Join(layout.DraftDir(), "widgets", "Badge.qml"), []byte("import QtQuick\nText { text: \"hi\" }\n"), 0o644)
+			case 3:
+				// Already previewing; compositor edit should still trigger Compositor reload.
+				_ = os.WriteFile(filepath.Join(layout.DraftDir(), "compositor", "hypr.lua"), []byte("-- override\n"), 0o644)
+			}
+			srv.write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(promptReq.ID),
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+		}
+	})
+
+	sock := startTestServer(t, Config{
+		WorkDir:      layout.DraftDir(),
+		AgentFactory: factory,
+		AutoPreview:  true,
+		DigestFn:     store.Digest,
+		Overlay:      store,
+		OnOverlayChanged: func(_ context.Context, ch userstore.OverlayChanges) {
+			mu.Lock()
+			reloadHistory = append(reloadHistory, ch)
+			mu.Unlock()
+		},
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	runTurn := func(text string) Event {
+		sendCmd(t, conn, Command{Type: "prompt", Text: text})
+		sawDone := false
+		for {
+			ev := readEvent(t, r)
+			if ev.Type == "prompt_done" {
+				sawDone = true
+				continue
+			}
+			if sawDone && ev.Type == "state" {
+				return ev
+			}
+		}
+	}
+
+	// Turn 1: read-only -> not previewing, no reload.
+	st1 := runTurn("Just checking")
+	if st1.Previewing {
+		t.Fatal("expected read-only turn not to trigger preview")
+	}
+
+	// Turn 2: widget edit -> previewing=true already on state after prompt_done, Widgets reload only.
+	st2 := runTurn("Add badge widget")
+	if !st2.Previewing {
+		t.Fatal("expected widget edit turn to auto-preview before prompt_done")
+	}
+
+	// Turn 3: compositor edit while already previewing -> Compositor reload.
+	st3 := runTurn("Tweak hypr")
+	if !st3.Previewing {
+		t.Fatal("expected previewing to remain true")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reloadHistory) != 2 {
+		t.Fatalf("expected 2 reloads, got %d: %+v", len(reloadHistory), reloadHistory)
+	}
+	if reloadHistory[0] != (userstore.OverlayChanges{Widgets: true}) {
+		t.Fatalf("turn 2 reload = %+v, want Widgets only", reloadHistory[0])
+	}
+	if reloadHistory[1] != (userstore.OverlayChanges{Compositor: true}) {
+		t.Fatalf("turn 3 reload = %+v, want Compositor only", reloadHistory[1])
+	}
+}
+
+func TestServeCancelledTurnAndDisabledAutoPreviewSkipReload(t *testing.T) {
+	root := t.TempDir()
+	layout := paths.Layout{
+		DataDir:    filepath.Join(root, "data"),
+		StateDir:   filepath.Join(root, "state"),
+		RuntimeDir: filepath.Join(root, "run"),
+	}
+	store := userstore.Store{Layout: layout}
+	if _, err := store.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var reloads atomic.Int32
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_cancel"}})
+		promptReq, _ := srv.read()
+		_ = os.WriteFile(filepath.Join(layout.DraftDir(), "widgets", "Half.qml"), []byte("bad"), 0o644)
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(promptReq.ID),
+			"result":  map[string]any{"stopReason": "cancelled"},
+		})
+		_, _ = srv.read()
+	})
+
+	sock := startTestServer(t, Config{
+		WorkDir:      layout.DraftDir(),
+		AgentFactory: factory,
+		AutoPreview:  true,
+		DigestFn:     store.Digest,
+		Overlay:      store,
+		OnOverlayChanged: func(_ context.Context, _ userstore.OverlayChanges) {
+			reloads.Add(1)
+		},
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r)
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Cancel me"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "prompt_done" {
+			break
+		}
+	}
+	if reloads.Load() != 0 {
+		t.Fatalf("expected 0 reloads on cancelled turn, got %d", reloads.Load())
+	}
+	if st, _ := store.Status(); st.Previewing {
+		t.Fatal("expected cancelled turn not to enter preview mode")
+	}
+}
+
+func TestServeResetMidTurnSuppressesStalePromptDone(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_old"}})
+		promptReq, _ := srv.read()
+		close(started)
+		<-release
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(promptReq.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+	})
+
+	sock := startTestServer(t, Config{AgentFactory: factory})
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r)
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Long turn"})
+	<-started
+	sendCmd(t, conn, Command{Type: "reset"})
+
+	// Wait for state event showing cleared session after reset.
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "state" && ev.SessionID == "" && !ev.Busy {
+			break
+		}
+	}
+	close(release)
+
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	line, err := r.ReadBytes('\n')
+	if err == nil {
+		var ev Event
+		if json.Unmarshal(line, &ev) == nil && ev.Type == "prompt_done" {
+			t.Fatalf("unexpected stale prompt_done after reset: %+v", ev)
+		}
+	}
+}
+
+func TestServeCancelCommandSuppressesAutoPreviewEvenOnEndTurn(t *testing.T) {
+	root := t.TempDir()
+	layout := paths.Layout{
+		DataDir:    filepath.Join(root, "data"),
+		StateDir:   filepath.Join(root, "state"),
+		RuntimeDir: filepath.Join(root, "run"),
+	}
+	store := userstore.Store{Layout: layout}
+	if _, err := store.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	var reloads atomic.Int32
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		initReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(initReq.ID), "result": map[string]any{"protocolVersion": 1}})
+		newReq, _ := srv.read()
+		srv.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(newReq.ID), "result": map[string]any{"sessionId": "sess_c2"}})
+		promptReq, _ := srv.read()
+		close(started)
+		// Wait for session/cancel notification, then return stopReason: "end_turn" anyway.
+		_, _ = srv.read()
+		_ = os.WriteFile(filepath.Join(layout.DraftDir(), "widgets", "Race.qml"), []byte("bad"), 0o644)
+		srv.write(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(promptReq.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		_, _ = srv.read()
+	})
+
+	sock := startTestServer(t, Config{
+		WorkDir:      layout.DraftDir(),
+		AgentFactory: factory,
+		AutoPreview:  true,
+		DigestFn:     store.Digest,
+		Overlay:      store,
+		OnOverlayChanged: func(_ context.Context, _ userstore.OverlayChanges) {
+			reloads.Add(1)
+		},
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r)
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "Cancel race"})
+	<-started
+	sendCmd(t, conn, Command{Type: "cancel"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "prompt_done" {
+			break
+		}
+	}
+	if reloads.Load() != 0 {
+		t.Fatalf("expected 0 reloads when cancel raced with end_turn, got %d", reloads.Load())
+	}
+	if st, _ := store.Status(); st.Previewing {
+		t.Fatal("expected cancelled prompt not to preview even on end_turn")
+	}
+}
+
+func TestServeOverlayCommandUsesTargetedDiffAndSkipsNoOpKeepReload(t *testing.T) {
+	root := t.TempDir()
+	layout := paths.Layout{
+		DataDir:    filepath.Join(root, "data"),
+		StateDir:   filepath.Join(root, "state"),
+		RuntimeDir: filepath.Join(root, "run"),
+	}
+	store := userstore.Store{Layout: layout}
+	if _, err := store.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layout.DraftDir(), "compositor", "hypr.lua"), []byte("-- keybind\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu      sync.Mutex
+		reloads []userstore.OverlayChanges
+	)
+	sock := startTestServer(t, Config{
+		WorkDir:                layout.DraftDir(),
+		Overlay:                store,
+		ActiveDigestFn:         store.ActiveDigest,
+		LatestSnapshotDigestFn: store.LatestSnapshotDigest,
+		OnOverlayChanged: func(_ context.Context, ch userstore.OverlayChanges) {
+			mu.Lock()
+			reloads = append(reloads, ch)
+			mu.Unlock()
+		},
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	// Previewing compositor/hypr.lua should only request Compositor reload (no QML restart).
+	sendCmd(t, conn, Command{Type: "overlay", Action: "preview"})
+	st1 := readEvent(t, r)
+	if !st1.Previewing {
+		t.Fatalf("expected previewing=true, got %+v", st1)
+	}
+
+	// Keeping an already-previewing overlay has identical active contents -> 0 reloads.
+	sendCmd(t, conn, Command{Type: "overlay", Action: "keep", Message: "keep hypr bind"})
+	st2 := readEvent(t, r)
+	if st2.Previewing {
+		t.Fatalf("expected previewing=false after keep, got %+v", st2)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reloads) != 1 || reloads[0] != (userstore.OverlayChanges{Compositor: true}) {
+		t.Fatalf("expected single Compositor-only reload, got %+v", reloads)
+	}
+}
+
+func TestDaemonAppliesConfiguredSessionModeAndModel(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		setModeID    string
+		setModeSess  string
+		setModelID   string
+		setModelSess string
+	)
+	factory := func(_ context.Context, onUpdate acp.UpdateHandler, onPerm acp.PermissionHandler) (*acp.Client, error) {
+		c2sR, c2sW := io.Pipe()
+		s2cR, s2cW := io.Pipe()
+		tr := &pipeTransport{r: s2cR, w: c2sW}
+		client, err := acp.NewClient(acp.ClientOptions{
+			Transport:    tr,
+			OnUpdate:     onUpdate,
+			OnPermission: onPerm,
+		})
+		if err != nil {
+			_ = tr.Close()
+			return nil, err
+		}
+
+		go func() {
+			defer s2cW.Close()
+			br := bufio.NewReader(c2sR)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var env struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if err := json.Unmarshal(line, &env); err != nil {
+					return
+				}
+				writeResp := func(result any) {
+					raw, _ := json.Marshal(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      env.ID,
+						"result":  result,
+					})
+					_, _ = s2cW.Write(append(raw, '\n'))
+				}
+				switch env.Method {
+				case "initialize":
+					writeResp(map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "ModeFake", "version": "1"},
+					})
+				case "session/new":
+					writeResp(map[string]any{
+						"sessionId": "sess-auto",
+						"modes": map[string]any{
+							"currentModeId": "default",
+							"availableModes": []map[string]any{
+								{"id": "default", "name": "Default"},
+								{"id": "auto", "name": "Auto"},
+							},
+						},
+						"models": map[string]any{
+							"currentModelId": "gemini-4-neon-high",
+							"availableModels": []map[string]any{
+								{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+								{"modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)"},
+							},
+						},
+					})
+				case "session/set_mode":
+					var p acp.SetSessionModeParams
+					_ = json.Unmarshal(env.Params, &p)
+					mu.Lock()
+					setModeSess = p.SessionID
+					setModeID = p.ModeID
+					mu.Unlock()
+					writeResp(map[string]any{})
+				case "session/set_model":
+					var p acp.SetSessionModelParams
+					_ = json.Unmarshal(env.Params, &p)
+					mu.Lock()
+					setModelSess = p.SessionID
+					setModelID = p.ModelID
+					mu.Unlock()
+					writeResp(map[string]any{})
+				case "session/prompt":
+					writeResp(map[string]any{"stopReason": "end_turn"})
+				}
+			}
+		}()
+		return client, nil
+	}
+
+	sock := startTestServer(t, Config{
+		SessionMode:  "auto",
+		AgentModel:   "gemini-helium-medium",
+		AgentFactory: factory,
+	})
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "hi"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "prompt_done" {
+			if ev.Error != "" {
+				t.Fatalf("unexpected prompt error: %s", ev.Error)
+			}
+			break
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if setModeSess != "sess-auto" || setModeID != "auto" {
+		t.Fatalf("session/set_mode = (%q, %q), want (sess-auto, auto)", setModeSess, setModeID)
+	}
+	if setModelSess != "sess-auto" || setModelID != "gemini-helium-medium" {
+		t.Fatalf("session/set_model = (%q, %q), want (sess-auto, gemini-helium-medium)", setModelSess, setModelID)
+	}
+}
+
+func TestDaemonBroadcastsAuthStatusAndRecoversMidSessionAuthExpiry(t *testing.T) {
+	var (
+		authCalls    atomic.Int32
+		sessionCount atomic.Int32
+		promptCount  atomic.Int32
+	)
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		authed := false
+		for {
+			msg, ok := srv.read()
+			if !ok {
+				return
+			}
+			switch msg.Method {
+			case "initialize":
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]any{"name": "AuthFake", "version": "1"},
+						"authMethods": []map[string]any{
+							{"id": "oauth-personal", "name": "Continue with Google", "description": "Log in with Google"},
+						},
+					},
+				})
+			case "session/new":
+				if !authed {
+					srv.write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"error":   map[string]any{"code": acp.ErrAuthRequiredCode, "message": "Authentication required"},
+					})
+					continue
+				}
+				n := sessionCount.Add(1)
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"sessionId": fmt.Sprintf("sess-%d", n)},
+				})
+			case "authenticate":
+				authCalls.Add(1)
+				authed = true
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{},
+				})
+			case "session/prompt":
+				n := promptCount.Add(1)
+				if n == 2 {
+					// Simulate mid-session OAuth token expiry on the second turn.
+					srv.write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"error":   map[string]any{"code": acp.ErrAuthRequiredCode, "message": "Token expired"},
+					})
+					continue
+				}
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	})
+
+	sock := startTestServer(t, Config{AgentFactory: factory})
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	collectTurn := func(text string, cancelAuth bool) ([]Event, []Event, string) {
+		sendCmd(t, conn, Command{Type: "prompt", Text: text})
+		var authReqs []Event
+		var authEvents []Event
+		for {
+			ev := readEvent(t, r)
+			if ev.Type == "auth_request" {
+				authReqs = append(authReqs, ev)
+				if cancelAuth {
+					sendCmd(t, conn, Command{Type: "auth", RequestID: ev.RequestID, Cancelled: true})
+				} else {
+					sendCmd(t, conn, Command{Type: "auth", RequestID: ev.RequestID, MethodID: "oauth-personal"})
+				}
+			}
+			if ev.Type == "auth_status" {
+				authEvents = append(authEvents, ev)
+			}
+			if ev.Type == "prompt_done" {
+				return authReqs, authEvents, ev.Error
+			}
+		}
+	}
+
+	// Turn 0: cancelling auth_request aborts cleanly without invoking authenticate.
+	reqs0, auth0, err0 := collectTurn("cancel-me", true)
+	if len(reqs0) != 1 || len(reqs0[0].AuthMethods) != 1 || reqs0[0].AuthMethods[0].ID != "oauth-personal" {
+		t.Fatalf("unexpected turn 0 auth_request: %+v", reqs0)
+	}
+	if len(auth0) != 0 || err0 != "sign-in cancelled" || authCalls.Load() != 0 {
+		t.Fatalf("expected clean cancel with 0 auth calls, got auth=%+v err=%q calls=%d", auth0, err0, authCalls.Load())
+	}
+
+	// Turn 1: user confirms auth_request -> authenticate + auth_status events -> prompt succeeds.
+	reqs1, auth1, err1 := collectTurn("hello", false)
+	if err1 != "" {
+		t.Fatalf("turn 1 failed: %s", err1)
+	}
+	if len(reqs1) != 1 || len(auth1) != 2 || auth1[0].Kind != "authenticating" || auth1[0].AuthName != "Continue with Google" || auth1[1].Kind != "done" {
+		t.Fatalf("unexpected turn 1 auth flow: reqs=%+v events=%+v", reqs1, auth1)
+	}
+
+	// Turn 2: mid-session -32000 resets session, asks user via auth_request, re-authenticates, and retries cleanly.
+	reqs2, auth2, err2 := collectTurn("second", false)
+	if err2 != "" {
+		t.Fatalf("turn 2 failed: %s", err2)
+	}
+	if len(reqs2) != 1 || len(auth2) != 2 || auth2[0].Kind != "authenticating" || auth2[1].Kind != "done" {
+		t.Fatalf("unexpected turn 2 re-auth flow: reqs=%+v events=%+v", reqs2, auth2)
+	}
+	if authCalls.Load() != 2 || sessionCount.Load() != 2 {
+		t.Fatalf("expected 2 auth calls and 2 sessions, got auth=%d sessions=%d", authCalls.Load(), sessionCount.Load())
 	}
 }

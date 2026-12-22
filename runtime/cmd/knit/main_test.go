@@ -8,13 +8,19 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/config"
 	"github.com/pablofgaeta/knit/runtime/internal/daemon"
+	"github.com/pablofgaeta/knit/runtime/internal/execx"
+	"github.com/pablofgaeta/knit/runtime/internal/paths"
+	"github.com/pablofgaeta/knit/runtime/internal/theme"
 )
 
 func TestPromptTerminalPermissionConcurrentSerialization(t *testing.T) {
@@ -279,4 +285,189 @@ func TestAskViaDaemonConcurrentToolUpdateAndPermissionNoRace(t *testing.T) {
 	if !strings.Contains(stderr.String(), "[tool] reading theme.qml") {
 		t.Fatalf("expected tool_call output in stderr, got %q", stderr.String())
 	}
+}
+
+func TestRunSupervisorWithShellNoneRunsDaemonOnly(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	layout := paths.Layout{
+		ConfigDir:  filepath.Join(root, "config", "knit"),
+		DataDir:    filepath.Join(root, "data", "knit"),
+		StateDir:   filepath.Join(root, "state", "knit"),
+		RuntimeDir: filepath.Join(root, "run", "knit"),
+	}
+	cfg := config.Default()
+	cfg.Shell = config.ShellNone
+	cfg.Compositor = config.CompositorNone
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runSupervisorWith(ctx, layout, execx.OSRunner{}, cfg, "")
+	}()
+
+	// Wait for daemon socket to come up without spawning Quickshell.
+	deadline := time.Now().Add(3 * time.Second)
+	var conn net.Conn
+	var err error
+	for time.Now().Before(deadline) {
+		conn, err = net.Dial("unix", layout.SocketFile())
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("daemon socket did not start in shell=none mode: %v", err)
+	}
+	_ = conn.Close()
+
+	// Core-managed AGENTS.md should exist in draft/ without Hyprland or Quickshell sections.
+	agentsBytes, err := os.ReadFile(filepath.Join(layout.DraftDir(), "AGENTS.md"))
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("expected draft/AGENTS.md: %v", err)
+	}
+	if strings.Contains(string(agentsBytes), "Quickshell QML Surface") || strings.Contains(string(agentsBytes), "Hyprland Lua Overrides") {
+		cancel()
+		<-done
+		t.Fatalf("expected shell=none & compositor=none AGENTS.md to omit both sections:\n%s", agentsBytes)
+	}
+
+	cancel()
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("runSupervisorWith returned error on clean cancel: %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for daemon-only supervisor shutdown")
+	}
+}
+
+func TestBuildContextSpecAndDirectACPEvaluatorGuard(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	quickshellDir := filepath.Join(root, "config", "quickshell")
+	if err := os.MkdirAll(quickshellDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layout := paths.Layout{
+		ConfigDir: filepath.Join(root, "config", "knit"),
+		DataDir:   filepath.Join(root, "data", "knit"),
+	}
+
+	cfgNone := config.Default()
+	cfgNone.Shell = config.ShellNone
+	specNone := buildContextSpec(layout, cfgNone, "")
+	if specNone.ShellDir != "" {
+		t.Fatalf("expected empty ShellDir when shell=none, got %q", specNone.ShellDir)
+	}
+
+	// When askDirectACP runs outside draftDir, evaluator must force ask mode.
+	cfgDraft := config.Default()
+	evalOutside := newDirectACPEvaluator(cfgDraft, layout, specNone, false)
+	dec := evalOutside.Evaluate(acp.PermissionRequest{
+		ToolCall: acp.PermissionToolCall{
+			Kind:      "edit",
+			Locations: []acp.ToolCallLocation{{Path: filepath.Join(layout.DraftDir(), "prefs.json")}},
+		},
+		Options: []acp.PermissionOption{{OptionID: "once", Name: "Allow once", Kind: "allow_once"}},
+	})
+	if dec.Allow {
+		t.Fatalf("expected direct ACP outside draftDir to force ask mode, got %+v", dec)
+	}
+}
+
+func TestRunInspectShotRejectsUnknownFlagsAndExtraPositionals(t *testing.T) {
+	t.Parallel()
+
+	layout := paths.Layout{ConfigDir: t.TempDir(), DataDir: t.TempDir(), RuntimeDir: t.TempDir()}
+	if err := runInspect(context.Background(), layout, execx.OSRunner{}, []string{"shot", "--bogus"}); err == nil {
+		t.Fatal("expected error for unknown --bogus flag")
+	}
+	if err := runInspect(context.Background(), layout, execx.OSRunner{}, []string{"shot", "/tmp/a.png", "/tmp/b.png"}); err == nil {
+		t.Fatal("expected error for extra positional shot argument")
+	}
+}
+
+type recordedExecRunner struct {
+	calls []string
+	fail  map[string]error
+}
+
+func (r *recordedExecRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	line := name + " " + strings.Join(args, " ")
+	r.calls = append(r.calls, line)
+	if err, ok := r.fail[name]; ok {
+		return nil, err
+	}
+	return []byte(`{"colorScheme":"light"}`), nil
+}
+
+func (r *recordedExecRunner) LookPath(name string) (string, error) {
+	return "/usr/bin/" + name, nil
+}
+
+func TestApplyThemeRoutesThroughShellIPCAndHonorsOSOnly(t *testing.T) {
+	t.Parallel()
+
+	layout := paths.Layout{ConfigDir: t.TempDir(), DataDir: t.TempDir(), RuntimeDir: t.TempDir()}
+	cfg := config.Default()
+
+	t.Run("default routes through qs ipc setTheme", func(t *testing.T) {
+		r := &recordedExecRunner{}
+		if err := applyTheme(context.Background(), layout, r, cfg, theme.Light, "", false); err != nil {
+			t.Fatalf("applyTheme failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "qs ipc call agent setTheme light") {
+			t.Fatalf("expected qs ipc setTheme light, got:\n%s", joined)
+		}
+		if strings.Contains(joined, "dconf") {
+			t.Fatalf("expected no direct dconf call when IPC succeeded, got:\n%s", joined)
+		}
+	})
+
+	t.Run("with wallpaper sets wallpaper then theme via IPC", func(t *testing.T) {
+		r := &recordedExecRunner{}
+		if err := applyTheme(context.Background(), layout, r, cfg, theme.Light, "/w/day.jpg", false); err != nil {
+			t.Fatalf("applyTheme failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "qs ipc call agent setWallpaper light /w/day.jpg") ||
+			!strings.Contains(joined, "qs ipc call agent setTheme light") {
+			t.Fatalf("expected setWallpaper + setTheme via IPC, got:\n%s", joined)
+		}
+	})
+
+	t.Run("osOnly bypasses qs ipc and updates dconf directly", func(t *testing.T) {
+		r := &recordedExecRunner{}
+		if err := applyTheme(context.Background(), layout, r, cfg, theme.Dark, "", true); err != nil {
+			t.Fatalf("applyTheme --os-only failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if strings.Contains(joined, "qs ipc") {
+			t.Fatalf("expected --os-only not to call qs ipc, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "dconf write /org/gnome/desktop/interface/color-scheme 'prefer-dark'") {
+			t.Fatalf("expected direct dconf call, got:\n%s", joined)
+		}
+	})
+
+	t.Run("ipc failure falls back to OS applier", func(t *testing.T) {
+		r := &recordedExecRunner{fail: map[string]error{"qs": errors.New("not running")}}
+		if err := applyTheme(context.Background(), layout, r, cfg, theme.Light, "", false); err != nil {
+			t.Fatalf("applyTheme fallback failed: %v", err)
+		}
+		joined := strings.Join(r.calls, "\n")
+		if !strings.Contains(joined, "dconf write /org/gnome/desktop/interface/color-scheme 'prefer-light'") {
+			t.Fatalf("expected dconf fallback when qs fails, got:\n%s", joined)
+		}
+	})
 }

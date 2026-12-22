@@ -20,6 +20,7 @@ import (
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
+	"github.com/pablofgaeta/knit/runtime/internal/policy"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 )
 
@@ -44,12 +45,20 @@ type OverlayController interface {
 
 // Config configures the local NDJSON Unix socket daemon.
 type Config struct {
-	SocketPath       string
-	WorkDir          string
-	AuthMethod       string
-	AgentFactory     AgentFactory
-	Overlay          OverlayController
-	OnOverlayChanged func(context.Context)
+	SocketPath             string
+	WorkDir                string
+	AuthMethod             string
+	AgentCommand           []string
+	SessionMode            string
+	AgentModel             string
+	AgentFactory           AgentFactory
+	Policy                 *policy.Evaluator
+	AutoPreview            bool
+	DigestFn               func() (userstore.TreeDigest, error)
+	ActiveDigestFn         func() (userstore.TreeDigest, error)
+	LatestSnapshotDigestFn func() (userstore.TreeDigest, error)
+	Overlay                OverlayController
+	OnOverlayChanged       func(context.Context, userstore.OverlayChanges)
 }
 
 // Command is an NDJSON request sent by a socket client (QML shell or `knit ask`).
@@ -59,6 +68,7 @@ type Command struct {
 	Images    []string `json:"images,omitempty"`
 	RequestID string   `json:"requestId,omitempty"`
 	OptionID  string   `json:"optionId,omitempty"`
+	MethodID  string   `json:"methodId,omitempty"`
 	Cancelled bool     `json:"cancelled,omitempty"`
 	Action    string   `json:"action,omitempty"`
 	Message   string   `json:"message,omitempty"`
@@ -70,6 +80,13 @@ type PendingPermission struct {
 	SessionID string                 `json:"sessionId"`
 	ToolCall  acp.PermissionToolCall `json:"toolCall"`
 	Options   []acp.PermissionOption `json:"options,omitempty"`
+}
+
+// PendingAuth describes an in-flight sign-in prompt awaiting user selection.
+type PendingAuth struct {
+	RequestID string           `json:"requestId"`
+	AgentName string           `json:"agentName,omitempty"`
+	Methods   []acp.AuthMethod `json:"methods"`
 }
 
 // Event is an NDJSON message broadcast by the daemon to connected clients.
@@ -84,6 +101,7 @@ type Event struct {
 	LastRecovery       string                  `json:"lastRecovery,omitempty"`
 	PendingPermission  *PendingPermission      `json:"pendingPermission,omitempty"`
 	PendingPermissions []PendingPermission     `json:"pendingPermissions,omitempty"`
+	PendingAuth        *PendingAuth            `json:"pendingAuth,omitempty"`
 	PromptText         string                  `json:"promptText,omitempty"`
 	Update             *acp.SessionUpdate      `json:"update,omitempty"`
 	RequestID          string                  `json:"requestId,omitempty"`
@@ -93,6 +111,11 @@ type Event struct {
 	Kind               string                  `json:"kind,omitempty"`
 	Recovery           string                  `json:"recovery,omitempty"`
 	StderrTail         string                  `json:"stderrTail,omitempty"`
+	Authenticating     bool                    `json:"authenticating,omitempty"`
+	AuthMethod         string                  `json:"authMethod,omitempty"`
+	AuthName           string                  `json:"authName,omitempty"`
+	AuthMethods        []acp.AuthMethod        `json:"authMethods,omitempty"`
+	Description        string                  `json:"description,omitempty"`
 	Error              string                  `json:"error,omitempty"`
 }
 
@@ -175,6 +198,16 @@ type permWaiter struct {
 	ch   chan acp.PermissionResponse
 }
 
+type authSelection struct {
+	methodID  string
+	cancelled bool
+}
+
+type authWaiter struct {
+	info PendingAuth
+	ch   chan authSelection
+}
+
 // Server hosts persistent ACP sessions over a local Unix domain socket.
 type Server struct {
 	cfg Config
@@ -186,18 +219,24 @@ type Server struct {
 	// Lock ordering: broadcastMu -> stateMu -> clientsMu.
 	broadcastMu sync.Mutex
 
-	stateMu        sync.Mutex
-	closed         bool
-	sessionGen     uint64
-	activePromptID uint64
-	promptSeq      atomic.Uint64
-	agent          *acp.Client
-	agentInfo      acp.AgentInfo
-	sessionID      string
-	busy           bool
-	promptCancel   context.CancelFunc
-	pendingPerms   map[string]*permWaiter
-	permSeq        atomic.Int64
+	stateMu         sync.Mutex
+	closed          bool
+	sessionGen      uint64
+	activePromptID  uint64
+	promptSeq       atomic.Uint64
+	agent           *acp.Client
+	agentInfo       acp.AgentInfo
+	sessionID       string
+	authenticating  bool
+	authMethod      string
+	authName        string
+	busy            bool
+	promptCancelled bool
+	promptCancel    context.CancelFunc
+	pendingPerms    map[string]*permWaiter
+	permSeq         atomic.Int64
+	pendingAuth     *authWaiter
+	authSeq         atomic.Int64
 
 	wg sync.WaitGroup
 }
@@ -276,10 +315,13 @@ func (s *Server) NotifyWatchdog(kind, recovery, stderrTail string) {
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	cc := newClientConn(conn)
-	// Enqueue initial state snapshot before registering for live broadcasts so
-	// clients always observe initial state first.
+	// Enqueue initial state snapshot and register client under broadcastMu so
+	// no concurrent state broadcast is missed or ordered before initial state.
+	s.broadcastMu.Lock()
 	cc.send(s.snapshotState())
-	if !s.addClient(cc) {
+	added := s.addClient(cc)
+	s.broadcastMu.Unlock()
+	if !added {
 		cc.close()
 		return
 	}
@@ -345,6 +387,11 @@ func (s *Server) handleCommand(ctx context.Context, cc *clientConn, cmd Command)
 			cc.send(Event{Type: "error", Error: err.Error()})
 		}
 
+	case "auth":
+		if err := s.resolveAuth(cmd.RequestID, cmd.MethodID, cmd.Cancelled); err != nil {
+			cc.send(Event{Type: "error", Error: err.Error()})
+		}
+
 	case "reset":
 		s.resetSession()
 		s.broadcastState()
@@ -393,6 +440,7 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 	promptCtx, cancel := context.WithCancel(ctx)
 	myPromptID := s.promptSeq.Add(1)
 	s.busy = true
+	s.promptCancelled = false
 	s.activePromptID = myPromptID
 	s.promptCancel = cancel
 	s.stateMu.Unlock()
@@ -414,56 +462,150 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 
 		client, sessionID, gen, promptErr = s.ensureSession(promptCtx)
 		if promptErr == nil {
-			s.broadcastState()
+			s.broadcastMu.Lock()
+			s.stateMu.Lock()
+			stillActive := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed
+			s.stateMu.Unlock()
+			if !stillActive {
+				s.broadcastMu.Unlock()
+				return
+			}
+			s.broadcast(s.snapshotState())
 			s.broadcast(Event{
 				Type:       "prompt_started",
 				SessionID:  sessionID,
 				PromptText: text,
 			})
+			s.broadcastMu.Unlock()
+
+			var (
+				beforeDigest userstore.TreeDigest
+				beforeOK     bool
+			)
+			if s.cfg.AutoPreview && s.cfg.DigestFn != nil && s.cfg.Overlay != nil {
+				if d, dErr := s.cfg.DigestFn(); dErr == nil {
+					beforeDigest = d
+					beforeOK = true
+				}
+			}
 
 			res, err := client.Prompt(promptCtx, acp.PromptParams{
 				SessionID: sessionID,
 				Prompt:    blocks,
 			})
+			if err != nil && isAuthRequiredErr(err) && promptCtx.Err() == nil {
+				var oldClient *acp.Client
+				s.stateMu.Lock()
+				canRetry := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed && !s.promptCancelled && s.agent == client
+				if canRetry {
+					oldClient = s.agent
+					s.agent = nil
+					s.agentInfo = acp.AgentInfo{}
+					s.sessionID = ""
+					s.sessionGen++
+				}
+				s.stateMu.Unlock()
+				if oldClient != nil {
+					_ = oldClient.Close()
+				}
+				if canRetry {
+					client2, sid2, gen2, err2 := s.ensureSession(promptCtx)
+					if err2 != nil {
+						err = err2
+					} else {
+						client, sessionID, gen = client2, sid2, gen2
+						s.broadcastMu.Lock()
+						s.stateMu.Lock()
+						cancelled := s.promptCancelled
+						stillOK := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed && !cancelled
+						s.stateMu.Unlock()
+						if stillOK {
+							s.broadcast(s.snapshotState())
+						}
+						s.broadcastMu.Unlock()
+						if stillOK {
+							res, err = client.Prompt(promptCtx, acp.PromptParams{
+								SessionID: sessionID,
+								Prompt:    blocks,
+							})
+						} else if cancelled {
+							err = context.Canceled
+						}
+					}
+				}
+			}
 			if err != nil {
 				promptErr = err
 			} else {
 				stopReason = res.StopReason
+				if beforeOK && stopReason != "cancelled" && promptCtx.Err() == nil {
+					s.stateMu.Lock()
+					stillCurrent := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed && !s.promptCancelled
+					s.stateMu.Unlock()
+					if stillCurrent {
+						if afterDigest, dErr := s.cfg.DigestFn(); dErr == nil {
+							if diff := userstore.DiffDigests(beforeDigest, afterDigest); diff.Any() {
+								previewOK := false
+								if st, stErr := s.cfg.Overlay.Status(); stErr == nil {
+									if st.Previewing {
+										previewOK = true
+									} else if _, pErr := s.cfg.Overlay.Preview(promptCtx); pErr == nil {
+										previewOK = true
+									}
+								}
+								if previewOK && s.cfg.OnOverlayChanged != nil {
+									s.cfg.OnOverlayChanged(promptCtx, diff)
+								}
+							}
+						}
+					}
+				}
 			}
 		}
 
-		// Clear busy and dead-agent state BEFORE broadcasting prompt_done so a client
-		// reacting to prompt_done with an immediate follow-up prompt never races.
-		var deadClient *acp.Client
+		// Hold broadcastMu across completion state transition + prompt_done + final state
+		// so no concurrent broadcastState() can interleave a stale Busy:true after prompt_done.
+		var (
+			deadClient *acp.Client
+			isCurrent  bool
+		)
+		s.broadcastMu.Lock()
 		s.stateMu.Lock()
 		if client != nil && isClientClosed(client) && s.agent == client && s.sessionGen == gen {
 			deadClient = s.agent
+			s.sessionGen++
 			s.agent = nil
 			s.agentInfo = acp.AgentInfo{}
 			s.sessionID = ""
 		}
 		if s.activePromptID == myPromptID {
+			isCurrent = true
 			s.busy = false
+			s.promptCancelled = false
 			s.activePromptID = 0
 			s.promptCancel = nil
 			s.clearPendingPermissionsLocked(acp.CancelPermission())
+			s.clearPendingAuthLocked()
 		}
 		s.stateMu.Unlock()
+
+		if isCurrent {
+			doneEv := Event{
+				Type:       "prompt_done",
+				SessionID:  sessionID,
+				StopReason: stopReason,
+			}
+			if promptErr != nil {
+				doneEv.Error = promptErr.Error()
+			}
+			s.broadcast(doneEv)
+			s.broadcast(s.snapshotState())
+		}
+		s.broadcastMu.Unlock()
 
 		if deadClient != nil {
 			_ = deadClient.Close()
 		}
-
-		doneEv := Event{
-			Type:       "prompt_done",
-			SessionID:  sessionID,
-			StopReason: stopReason,
-		}
-		if promptErr != nil {
-			doneEv.Error = promptErr.Error()
-		}
-		s.broadcast(doneEv)
-		s.broadcastState()
 	}()
 }
 
@@ -477,6 +619,32 @@ func isClientClosed(c *acp.Client) bool {
 	default:
 		return false
 	}
+}
+
+func isAuthRequiredErr(err error) bool {
+	var rpcErr *acp.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == acp.ErrAuthRequiredCode
+}
+
+func pickAuthMethod(methods []acp.AuthMethod, preferred string) acp.AuthMethod {
+	want := strings.TrimSpace(preferred)
+	if want != "" {
+		for _, m := range methods {
+			if m.ID == want {
+				return m
+			}
+		}
+		for _, m := range methods {
+			if strings.EqualFold(strings.TrimSpace(m.ID), want) {
+				return m
+			}
+		}
+		return acp.AuthMethod{ID: want, Name: want}
+	}
+	if len(methods) > 0 {
+		return methods[0]
+	}
+	return acp.AuthMethod{}
 }
 
 func (s *Server) ensureSession(ctx context.Context) (*acp.Client, string, uint64, error) {
@@ -508,7 +676,7 @@ func (s *Server) ensureSession(ctx context.Context) (*acp.Client, string, uint64
 
 	factory := s.cfg.AgentFactory
 	if factory == nil {
-		factory = defaultAgentFactory(s.cfg.WorkDir)
+		factory = defaultAgentFactory(s.cfg.WorkDir, s.cfg.AgentCommand)
 	}
 
 	onUpdate := func(u acp.SessionUpdate) {
@@ -536,15 +704,70 @@ func (s *Server) ensureSession(ctx context.Context) (*acp.Client, string, uint64
 
 	sess, err := client.NewSession(ctx, acp.NewSessionParams{CWD: cwd})
 	if err != nil {
-		var rpcErr *acp.RPCError
-		if errors.As(err, &rpcErr) && rpcErr.Code == acp.ErrAuthRequiredCode && len(initRes.AuthMethods) > 0 {
-			methodID := s.cfg.AuthMethod
-			if methodID == "" {
-				methodID = initRes.AuthMethods[0].ID
-			}
-			if authErr := client.Authenticate(ctx, methodID); authErr != nil {
+		if isAuthRequiredErr(err) && len(initRes.AuthMethods) > 0 {
+			method, cancelled, reqErr := s.requestAuthMethod(ctx, gen, initRes.AgentInfo.Name, initRes.AuthMethods)
+			if reqErr != nil {
 				_ = client.Close()
-				return nil, "", gen, fmt.Errorf("acp authenticate (%s): %w", methodID, authErr)
+				return nil, "", gen, reqErr
+			}
+			if cancelled {
+				_ = client.Close()
+				return nil, "", gen, errors.New("sign-in cancelled")
+			}
+			s.broadcastMu.Lock()
+			s.stateMu.Lock()
+			stillCurrent := !s.closed && s.sessionGen == gen
+			if stillCurrent {
+				s.authenticating = true
+				s.authMethod = method.ID
+				s.authName = method.Name
+			}
+			s.stateMu.Unlock()
+			if stillCurrent {
+				s.broadcast(Event{
+					Type:        "auth_status",
+					Kind:        "authenticating",
+					AuthMethod:  method.ID,
+					AuthName:    method.Name,
+					Description: method.Description,
+				})
+			}
+			s.broadcastMu.Unlock()
+
+			authErr := client.Authenticate(ctx, method.ID)
+
+			s.broadcastMu.Lock()
+			s.stateMu.Lock()
+			stillCurrent = !s.closed && s.sessionGen == gen
+			if stillCurrent {
+				s.authenticating = false
+				s.authMethod = ""
+				s.authName = ""
+			}
+			s.stateMu.Unlock()
+			if stillCurrent {
+				if authErr != nil {
+					s.broadcast(Event{
+						Type:       "auth_status",
+						Kind:       "failed",
+						AuthMethod: method.ID,
+						AuthName:   method.Name,
+						Error:      authErr.Error(),
+					})
+				} else {
+					s.broadcast(Event{
+						Type:       "auth_status",
+						Kind:       "done",
+						AuthMethod: method.ID,
+						AuthName:   method.Name,
+					})
+				}
+			}
+			s.broadcastMu.Unlock()
+
+			if authErr != nil {
+				_ = client.Close()
+				return nil, "", gen, fmt.Errorf("acp authenticate (%s): %w", method.ID, authErr)
 			}
 			sess, err = client.NewSession(ctx, acp.NewSessionParams{CWD: cwd})
 		}
@@ -552,6 +775,33 @@ func (s *Server) ensureSession(ctx context.Context) (*acp.Client, string, uint64
 	if err != nil {
 		_ = client.Close()
 		return nil, "", gen, fmt.Errorf("acp session/new: %w", err)
+	}
+
+	if s.cfg.SessionMode != "" {
+		if mErr := client.ApplyPreferredMode(ctx, sess, s.cfg.SessionMode); mErr != nil {
+			if ctx.Err() != nil {
+				_ = client.Close()
+				return nil, "", gen, ctx.Err()
+			}
+			if isClientClosed(client) {
+				_ = client.Close()
+				return nil, "", gen, fmt.Errorf("acp session/set_mode (%s): %w", s.cfg.SessionMode, mErr)
+			}
+			fmt.Fprintf(os.Stderr, "knit: acp session/set_mode (%s): %v\n", s.cfg.SessionMode, mErr)
+		}
+	}
+	if s.cfg.AgentModel != "" {
+		if mErr := client.ApplyPreferredModel(ctx, sess, s.cfg.AgentModel); mErr != nil {
+			if ctx.Err() != nil {
+				_ = client.Close()
+				return nil, "", gen, ctx.Err()
+			}
+			if isClientClosed(client) {
+				_ = client.Close()
+				return nil, "", gen, fmt.Errorf("acp session/set_model (%s): %w", s.cfg.AgentModel, mErr)
+			}
+			fmt.Fprintf(os.Stderr, "knit: acp session/set_model (%s): %v\n", s.cfg.AgentModel, mErr)
+		}
 	}
 
 	s.stateMu.Lock()
@@ -577,7 +827,11 @@ func (s *Server) cancelPrompt(ctx context.Context) {
 	sid := s.sessionID
 	cancel := s.promptCancel
 	promptID := s.activePromptID
+	if s.busy {
+		s.promptCancelled = true
+	}
 	s.clearPendingPermissionsLocked(acp.CancelPermission())
+	s.clearPendingAuthLocked()
 	s.stateMu.Unlock()
 
 	if agent != nil && sid != "" {
@@ -616,10 +870,15 @@ func (s *Server) resetSession() {
 	s.agent = nil
 	s.agentInfo = acp.AgentInfo{}
 	s.sessionID = ""
+	s.authenticating = false
+	s.authMethod = ""
+	s.authName = ""
 	s.busy = false
+	s.promptCancelled = false
 	s.activePromptID = 0
 	s.promptCancel = nil
 	s.clearPendingPermissionsLocked(acp.CancelPermission())
+	s.clearPendingAuthLocked()
 	s.stateMu.Unlock()
 
 	if cancel != nil {
@@ -645,6 +904,19 @@ func (s *Server) onAgentUpdate(gen uint64, u acp.SessionUpdate) {
 }
 
 func (s *Server) onAgentPermission(gen uint64, ctx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
+	s.stateMu.Lock()
+	stale := s.sessionGen != gen || s.closed
+	s.stateMu.Unlock()
+	if stale {
+		return acp.CancelPermission(), nil
+	}
+
+	if s.cfg.Policy != nil {
+		if dec := s.cfg.Policy.Evaluate(req); dec.Allow {
+			return acp.SelectPermission(dec.OptionID), nil
+		}
+	}
+
 	seq := s.permSeq.Add(1)
 	reqID := fmt.Sprintf("perm-%d", seq)
 	ch := make(chan acp.PermissionResponse, 1)
@@ -751,10 +1023,114 @@ func (s *Server) clearPendingPermissionsLocked(resp acp.PermissionResponse) {
 	}
 }
 
+func (s *Server) clearPendingAuthLocked() {
+	if s.pendingAuth != nil {
+		select {
+		case s.pendingAuth.ch <- authSelection{cancelled: true}:
+		default:
+		}
+		s.pendingAuth = nil
+	}
+}
+
+func (s *Server) requestAuthMethod(ctx context.Context, gen uint64, agentName string, methods []acp.AuthMethod) (acp.AuthMethod, bool, error) {
+	if strings.TrimSpace(s.cfg.AuthMethod) != "" {
+		return pickAuthMethod(methods, s.cfg.AuthMethod), false, nil
+	}
+	methodsCopy := make([]acp.AuthMethod, len(methods))
+	copy(methodsCopy, methods)
+
+	reqID := fmt.Sprintf("auth-%d", s.authSeq.Add(1))
+	ch := make(chan authSelection, 1)
+	waiter := &authWaiter{
+		info: PendingAuth{
+			RequestID: reqID,
+			AgentName: agentName,
+			Methods:   methodsCopy,
+		},
+		ch: ch,
+	}
+
+	s.broadcastMu.Lock()
+	s.stateMu.Lock()
+	if s.closed || s.sessionGen != gen || s.promptCancelled {
+		s.stateMu.Unlock()
+		s.broadcastMu.Unlock()
+		if ctx.Err() != nil {
+			return acp.AuthMethod{}, true, ctx.Err()
+		}
+		return acp.AuthMethod{}, true, nil
+	}
+	s.pendingAuth = waiter
+	s.stateMu.Unlock()
+
+	s.broadcast(Event{
+		Type:        "auth_request",
+		RequestID:   reqID,
+		AgentName:   agentName,
+		AuthMethods: methodsCopy,
+	})
+	s.broadcast(s.snapshotState())
+	s.broadcastMu.Unlock()
+
+	select {
+	case sel := <-ch:
+		s.broadcastState()
+		if sel.cancelled || strings.TrimSpace(sel.methodID) == "" {
+			return acp.AuthMethod{}, true, nil
+		}
+		return pickAuthMethod(methods, sel.methodID), false, nil
+	case <-ctx.Done():
+		s.stateMu.Lock()
+		if s.pendingAuth == waiter {
+			s.pendingAuth = nil
+		}
+		s.stateMu.Unlock()
+		s.broadcastState()
+		return acp.AuthMethod{}, true, ctx.Err()
+	}
+}
+
+func (s *Server) resolveAuth(requestID, methodID string, cancelled bool) error {
+	s.stateMu.Lock()
+	if s.pendingAuth == nil {
+		s.stateMu.Unlock()
+		return errors.New("no pending sign-in request")
+	}
+	if requestID != "" && s.pendingAuth.info.RequestID != requestID {
+		s.stateMu.Unlock()
+		return fmt.Errorf("sign-in request %q not found", requestID)
+	}
+	waiter := s.pendingAuth
+	s.pendingAuth = nil
+	s.stateMu.Unlock()
+
+	select {
+	case waiter.ch <- authSelection{methodID: strings.TrimSpace(methodID), cancelled: cancelled}:
+	default:
+	}
+	s.broadcastState()
+	return nil
+}
+
 func (s *Server) handleOverlay(ctx context.Context, action, message string) error {
 	if s.cfg.Overlay == nil {
 		return errors.New("overlay controller not configured")
 	}
+	var (
+		before        userstore.TreeDigest
+		beforeErr     error
+		wasPreviewing bool
+		statusOK      bool
+	)
+	if s.cfg.ActiveDigestFn != nil {
+		before, beforeErr = s.cfg.ActiveDigestFn()
+	}
+	if st, stErr := s.cfg.Overlay.Status(); stErr == nil {
+		wasPreviewing = st.Previewing
+		statusOK = true
+	}
+
 	switch action {
 	case "preview":
 		if _, err := s.cfg.Overlay.Preview(ctx); err != nil {
@@ -772,7 +1148,28 @@ func (s *Server) handleOverlay(ctx context.Context, action, message string) erro
 		return fmt.Errorf("unknown overlay action %q", action)
 	}
 	if s.cfg.OnOverlayChanged != nil {
-		s.cfg.OnOverlayChanged(ctx)
+		if s.cfg.ActiveDigestFn != nil && beforeErr == nil && (action != "preview" || statusOK) {
+			if after, afterErr := s.cfg.ActiveDigestFn(); afterErr == nil {
+				base := before
+				canDiff := true
+				if action == "preview" && wasPreviewing {
+					if s.cfg.LatestSnapshotDigestFn == nil {
+						canDiff = false
+					} else if snap, sErr := s.cfg.LatestSnapshotDigestFn(); sErr == nil {
+						base = snap
+					} else {
+						canDiff = false
+					}
+				}
+				if canDiff {
+					if diff := userstore.DiffDigests(base, after); diff.Any() {
+						s.cfg.OnOverlayChanged(ctx, diff)
+					}
+					return nil
+				}
+			}
+		}
+		s.cfg.OnOverlayChanged(ctx, userstore.FullReloadChanges())
 	}
 	return nil
 }
@@ -786,11 +1183,14 @@ func (s *Server) broadcastState() {
 func (s *Server) snapshotState() Event {
 	s.stateMu.Lock()
 	ev := Event{
-		Type:         "state",
-		SessionID:    s.sessionID,
-		Busy:         s.busy,
-		AgentName:    s.agentInfo.Name,
-		AgentVersion: s.agentInfo.Version,
+		Type:           "state",
+		SessionID:      s.sessionID,
+		Busy:           s.busy,
+		AgentName:      s.agentInfo.Name,
+		AgentVersion:   s.agentInfo.Version,
+		Authenticating: s.authenticating,
+		AuthMethod:     s.authMethod,
+		AuthName:       s.authName,
 	}
 	if len(s.pendingPerms) > 0 {
 		waiters := make([]*permWaiter, 0, len(s.pendingPerms))
@@ -805,6 +1205,16 @@ func (s *Server) snapshotState() Event {
 		ev.PendingPermissions = perms
 		first := perms[0]
 		ev.PendingPermission = &first
+	}
+	if s.pendingAuth != nil {
+		methodsCopy := make([]acp.AuthMethod, len(s.pendingAuth.info.Methods))
+		copy(methodsCopy, s.pendingAuth.info.Methods)
+		pa := PendingAuth{
+			RequestID: s.pendingAuth.info.RequestID,
+			AgentName: s.pendingAuth.info.AgentName,
+			Methods:   methodsCopy,
+		}
+		ev.PendingAuth = &pa
 	}
 	s.stateMu.Unlock()
 
@@ -867,12 +1277,16 @@ func (s *Server) broadcast(ev Event) {
 	}
 }
 
-func defaultAgentFactory(workDir string) AgentFactory {
+func defaultAgentFactory(workDir string, command []string) AgentFactory {
 	return func(ctx context.Context, onUpdate acp.UpdateHandler, onPerm acp.PermissionHandler) (*acp.Client, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		tr, err := acp.StartStdio(acp.DefaultCommand(), workDir, os.Stderr)
+		cmd := command
+		if len(cmd) == 0 {
+			cmd = acp.DefaultCommand()
+		}
+		tr, err := acp.StartStdio(cmd, workDir, os.Stderr)
 		if err != nil {
 			return nil, err
 		}

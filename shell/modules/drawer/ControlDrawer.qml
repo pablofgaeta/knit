@@ -34,10 +34,30 @@ PanelWindow {
         ? WlrKeyboardFocus.Exclusive
         : WlrKeyboardFocus.None
 
+    property int openedWorkspaceId: 0
+    property int observedWorkspaceId: 0
+    property bool suppressWorkspaceGuard: false
+
+    Connections {
+        target: Compositor
+        function onFocusedWorkspaceIdChanged() {
+            if (root.active)
+                root.observedWorkspaceId = Compositor.focusedWorkspaceId;
+        }
+    }
+
     onActiveChanged: {
         if (active) {
+            openedWorkspaceId = Compositor.focusedWorkspaceId;
+            observedWorkspaceId = Compositor.focusedWorkspaceId;
+            suppressWorkspaceGuard = false;
             contentFlick.contentY = 0;
             drawerFocus.forceActiveFocus();
+        } else {
+            if (!suppressWorkspaceGuard && openedWorkspaceId > 0 && observedWorkspaceId > 0 && observedWorkspaceId !== openedWorkspaceId) {
+                Compositor.guardDismissWorkspace(openedWorkspaceId, observedWorkspaceId);
+            }
+            suppressWorkspaceGuard = false;
         }
     }
 
@@ -381,6 +401,7 @@ PanelWindow {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
+                                    root.suppressWorkspaceGuard = true;
                                     Compositor.focusWindow(modelData.address);
                                     ShellState.setDrawerOpen(false);
                                 }

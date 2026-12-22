@@ -17,6 +17,8 @@ IpcHandler {
             activeSnapshot: Theme.activeSnapshot,
             lastRecovery: Theme.lastRecovery,
             userWidgets: Theme.userWidgets,
+            widgetRevision: Theme.widgetRevision,
+            widgetStates: Theme.widgetStates,
             barVisible: ShellState.barVisible,
             drawerOpen: ShellState.drawerOpen,
             promptOpen: ShellState.promptOpen,
@@ -80,5 +82,14 @@ IpcHandler {
 
     function reload(): void {
         Quickshell.reload(false);
+    }
+
+    function reloadOverlay(): void {
+        Theme.reloadOverlay();
+    }
+
+    function reloadWidgets(): void {
+        Theme.reloadOverlay();
+        Theme.reloadWidgets();
     }
 }

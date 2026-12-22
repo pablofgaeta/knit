@@ -68,7 +68,7 @@ Singleton {
         printErrors: false
         watchChanges: true
         onLoaded: root._parseOverlayPrefs()
-        onLoadFailed: root._userWidgets = []
+        onLoadFailed: root._setUserWidgetsIfChanged([])
         onFileChanged: reload()
     }
 
@@ -96,6 +96,10 @@ Singleton {
     }
 
     property bool _stateReady: false
+    property int widgetRevision: 0
+    property var widgetStates: ({})
+    property var _widgetSlotStates: ({})
+    readonly property var _widgetSlotCounter: ({ nextId: 1 })
     property string _defaultFileLightWallpaper: ""
     property string _defaultFileDarkWallpaper: ""
     property var _userWidgets: []
@@ -235,22 +239,38 @@ Singleton {
         }
     }
 
+    function _setUserWidgetsIfChanged(next): void {
+        const cur = root._userWidgets;
+        if (Array.isArray(cur) && cur.length === next.length) {
+            let same = true;
+            for (let i = 0; i < cur.length; i++) {
+                if (cur[i] !== next[i]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+                return;
+        }
+        root._userWidgets = next;
+    }
+
     function _parseOverlayPrefs(): void {
         try {
             const raw = overlayPrefsFile.text();
             if (!raw || raw.trim().length === 0) {
-                root._userWidgets = [];
+                root._setUserWidgetsIfChanged([]);
                 return;
             }
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.userWidgets)) {
-                root._userWidgets = parsed.userWidgets.map(w => String(w));
+                root._setUserWidgetsIfChanged(parsed.userWidgets.map(w => String(w)));
             } else {
-                root._userWidgets = [];
+                root._setUserWidgetsIfChanged([]);
             }
         } catch (e) {
             console.warn("knit: failed to parse overlay prefs.json:", e);
-            root._userWidgets = [];
+            root._setUserWidgetsIfChanged([]);
         }
     }
 
@@ -269,8 +289,41 @@ Singleton {
     }
 
     function reloadOverlay(): void {
+        root._hasDaemonOverlay = false;
         overlayPrefsFile.reload();
         overlayStatusFile.reload();
+    }
+
+    function reloadWidgets(): void {
+        root.widgetRevision += 1;
+    }
+
+    function allocWidgetSlotId(): int {
+        const id = root._widgetSlotCounter.nextId;
+        root._widgetSlotCounter.nextId = id + 1;
+        return id;
+    }
+
+    function setWidgetSlotState(slotId: int, name: string, status: string, detail: string): void {
+        const key = String(slotId);
+        const slots = Object.assign({}, root._widgetSlotStates);
+        if (!status || !name) {
+            delete slots[key];
+        } else {
+            slots[key] = { name: name, status: status, detail: detail || "" };
+        }
+        root._widgetSlotStates = slots;
+
+        const merged = {};
+        const keys = Object.keys(slots);
+        for (let i = 0; i < keys.length; i++) {
+            const entry = slots[keys[i]];
+            const prev = merged[entry.name];
+            if (!prev || (prev.status !== "ready" && entry.status === "ready")) {
+                merged[entry.name] = { status: entry.status, detail: entry.detail };
+            }
+        }
+        root.widgetStates = merged;
     }
 
     function syncSystemTheme(): void {
@@ -279,7 +332,7 @@ Singleton {
         _lastSyncedScheme = root.colorScheme;
         _lastSyncedWallpaper = root.activeWallpaper;
         themeSync.running = false;
-        const cmd = ["knit", "theme", root.colorScheme];
+        const cmd = ["knit", "theme", "--os-only", root.colorScheme];
         if (root.activeWallpaper.length > 0)
             cmd.push(root.activeWallpaper);
         themeSync.command = cmd;

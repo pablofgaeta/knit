@@ -1,5 +1,6 @@
 pragma Singleton
 
+import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 
@@ -12,6 +13,47 @@ Singleton {
 
     readonly property int focusedWorkspaceId: Hyprland.focusedWorkspace?.id ?? 1
     readonly property string focusedMonitor: Hyprland.focusedMonitor?.name ?? ""
+
+    property int _guardFromWs: 0
+    property int _guardTargetWs: 0
+
+    Timer {
+        id: workspaceGuardTimer
+        interval: 350
+        repeat: false
+        onTriggered: {
+            root._guardFromWs = 0;
+            root._guardTargetWs = 0;
+        }
+    }
+
+    function guardDismissWorkspace(fromWs: int, targetWs: int): void {
+        if (fromWs <= 0 || targetWs <= 0 || fromWs === targetWs) {
+            _guardFromWs = 0;
+            _guardTargetWs = 0;
+            workspaceGuardTimer.stop();
+            return;
+        }
+        _guardFromWs = fromWs;
+        _guardTargetWs = targetWs;
+        workspaceGuardTimer.restart();
+    }
+
+    onFocusedWorkspaceIdChanged: {
+        if (_guardTargetWs <= 0)
+            return;
+        if (focusedWorkspaceId === _guardFromWs) {
+            const target = _guardTargetWs;
+            _guardFromWs = 0;
+            _guardTargetWs = 0;
+            workspaceGuardTimer.stop();
+            Qt.callLater(() => root.focusWorkspace(target));
+        } else if (focusedWorkspaceId !== _guardTargetWs) {
+            _guardFromWs = 0;
+            _guardTargetWs = 0;
+            workspaceGuardTimer.stop();
+        }
+    }
 
     function formatAppName(raw: string): string {
         if (!raw)

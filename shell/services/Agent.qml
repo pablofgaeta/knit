@@ -22,6 +22,8 @@ Singleton {
     readonly property bool connected: daemonSocket.connected
 
     property bool busy: false
+    property string completionState: "" // "" | "done" | "error"
+    readonly property bool hasUnreadCompletion: completionState.length > 0
     property bool authenticating: false
     property string authMessage: ""
     property string sessionId: ""
@@ -49,6 +51,16 @@ Singleton {
         id: messagesModel
     }
 
+    Connections {
+        target: ShellState
+        function onPromptOpenChanged() {
+            root._syncCompletionViewed();
+        }
+        function onPickingFilesChanged() {
+            root._syncCompletionViewed();
+        }
+    }
+
     Socket {
         id: daemonSocket
         path: root.socketPath
@@ -62,6 +74,7 @@ Singleton {
                 root.authMessage = "";
                 root._authFailed = false;
                 root.busy = false;
+                root.completionState = "";
                 root.pendingPermission = null;
                 root.pendingAuth = null;
                 root.statusText = "";
@@ -175,6 +188,7 @@ Singleton {
         }
 
         root.lastError = "";
+        root.completionState = "";
         root.busy = true;
         root.statusText = "Thinking…";
         root._localPromptPending = true;
@@ -234,6 +248,7 @@ Singleton {
             root.sendCommand({ type: "reset" });
         messagesModel.clear();
         root.lastError = "";
+        root.completionState = "";
         root.statusText = "";
         root.pendingPermission = null;
         root.pendingAuth = null;
@@ -318,6 +333,19 @@ Singleton {
         root.attachments = [];
     }
 
+    function _isPromptVisible(): bool {
+        return ShellState.promptOpen && !ShellState.pickingFiles;
+    }
+
+    function _syncCompletionViewed(): void {
+        if (root._isPromptVisible() && root.completionState.length > 0)
+            root.completionState = "";
+    }
+
+    function clearCompletion(): void {
+        root.completionState = "";
+    }
+
     function _cleanupClipFiles(paths): void {
         if (!paths || paths.length === 0)
             return;
@@ -369,8 +397,10 @@ Singleton {
             const nextSession = ev.sessionId || "";
             // Only clear history when switching between two live sessions while idle;
             // never wipe an in-flight local prompt, mid-session re-auth, or crashed output.
-            if (!root._localPromptPending && !root.busy && !ev.busy && prevSession.length > 0 && nextSession.length > 0 && nextSession !== prevSession)
+            if (!root._localPromptPending && !root.busy && !ev.busy && prevSession.length > 0 && nextSession.length > 0 && nextSession !== prevSession) {
                 messagesModel.clear();
+                root.completionState = "";
+            }
             root.sessionId = nextSession;
             root.authenticating = Boolean(ev.authenticating);
             root.busy = Boolean(ev.busy);
@@ -403,6 +433,7 @@ Singleton {
         }
 
         case "prompt_started":
+            root.completionState = "";
             root.busy = true;
             if (root._localPromptPending) {
                 root._localPromptPending = false;
@@ -516,7 +547,9 @@ Singleton {
             }
             break;
 
-        case "prompt_done":
+        case "prompt_done": {
+            const hasError = Boolean((ev.error && ev.error.length > 0) || root._authFailed);
+            const wasCancelled = ev.stopReason === "cancelled";
             root.authenticating = false;
             root.busy = false;
             root.authMessage = "";
@@ -527,7 +560,18 @@ Singleton {
             if (ev.error && ev.error.length > 0 && !root._authFailed)
                 root.lastError = ev.error;
             root._authFailed = false;
+            if (!root._isPromptVisible()) {
+                if (hasError)
+                    root.completionState = "error";
+                else if (!wasCancelled)
+                    root.completionState = "done";
+                else
+                    root.completionState = "";
+            } else {
+                root.completionState = "";
+            }
             break;
+        }
 
         case "watchdog": {
             let notice = "";
@@ -555,6 +599,8 @@ Singleton {
                 root._localPromptPending = false;
                 root.busy = false;
                 root.statusText = "";
+                if (!root._isPromptVisible())
+                    root.completionState = "error";
                 if (messagesModel.count >= 2 &&
                     messagesModel.get(messagesModel.count - 1).role === "assistant" &&
                     messagesModel.get(messagesModel.count - 2).role === "user") {

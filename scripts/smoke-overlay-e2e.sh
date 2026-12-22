@@ -354,6 +354,182 @@ SUP_PID=""
 log "Suite 2 PASSED"
 
 # =============================================================================
+# Suite 2b: Offscreen QML Completion State & Theme Token Seam Check
+# =============================================================================
+if command -v qs >/dev/null 2>&1; then
+  log "=== Suite 2b: Offscreen QML completion state & Theme tokens ==="
+  S2_QML="$TMP_ROOT/s2-qml"
+  mkdir -p "$S2_QML/config" "$S2_QML/data" "$S2_QML/state" "$S2_QML/run" "$S2_QML/bin"
+  chmod 700 "$S2_QML/run"
+
+  cat >"$S2_QML/bin/knit" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$S2_QML/bin/knit"
+
+  cat >"$S2_QML/shell.qml" <<EOF
+import QtQuick
+import Quickshell
+import "file://$REPO_ROOT/shell/services"
+import "file://$REPO_ROOT/shell/theme"
+
+ShellRoot {
+    Timer {
+        interval: 50
+        running: true
+        repeat: false
+        onTriggered: {
+            const results = {};
+
+            // 1. Closed prompt: prompt_started -> prompt_done (end_turn) -> unread "done"
+            ShellState.setPromptOpen(false);
+            Agent.handleEvent(JSON.stringify({ type: "state", sessionId: "s1", busy: false }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "hi" }));
+            results.startedBusy = Agent.busy;
+            results.startedCompletion = Agent.completionState;
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn" }));
+            results.closedDoneState = Agent.completionState;
+            results.closedDoneUnread = Agent.hasUnreadCompletion;
+
+            // 2. Trailing daemon state broadcast with same sessionId preserves completionState
+            Agent.handleEvent(JSON.stringify({ type: "state", sessionId: "s1", busy: false }));
+            results.afterTrailingState = Agent.completionState;
+
+            // 3. Opening prompt clears unread completion
+            ShellState.setPromptOpen(true);
+            results.afterOpenPrompt = Agent.completionState;
+            results.afterOpenUnread = Agent.hasUnreadCompletion;
+
+            // 4. Open prompt: prompt_started -> prompt_done stays empty (already viewed)
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "open" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn" }));
+            results.openDoneState = Agent.completionState;
+
+            // 5. Closed prompt + error -> "error", then clearCompletion() clears it
+            ShellState.setPromptOpen(false);
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "err" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn", error: "boom" }));
+            results.closedErrorState = Agent.completionState;
+            results.closedErrorUnread = Agent.hasUnreadCompletion;
+            Agent.clearCompletion();
+            results.afterManualClear = Agent.completionState;
+
+            // 6. Closed prompt + auth failure followed by prompt_done without error -> "error"
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "auth" }));
+            Agent.handleEvent(JSON.stringify({ type: "auth_status", kind: "failed", error: "cancelled" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "cancelled" }));
+            results.closedAuthErrorState = Agent.completionState;
+            Agent.clearCompletion();
+
+            // 7. Closed prompt + cancelled without error -> stays empty
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "cancel" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "cancelled" }));
+            results.closedCancelledState = Agent.completionState;
+
+            // 8. Closed prompt + "done", then prompt_started clears it
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "first" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn" }));
+            results.beforeNextPrompt = Agent.completionState;
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "second" }));
+            results.afterNextPromptStart = Agent.completionState;
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "cancelled" }));
+
+            // 9. Open prompt while picking files -> marks unread; closing picker clears it
+            ShellState.setPromptOpen(true);
+            ShellState.pickingFiles = true;
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "pick" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn" }));
+            results.pickingFilesDone = Agent.completionState;
+            ShellState.pickingFiles = false;
+            results.afterPickingFilesClosed = Agent.completionState;
+
+            // 10. Switching to a different live session while idle clears unread completion
+            ShellState.setPromptOpen(false);
+            Agent.handleEvent(JSON.stringify({ type: "prompt_started", promptText: "s1-turn" }));
+            Agent.handleEvent(JSON.stringify({ type: "prompt_done", sessionId: "s1", stopReason: "end_turn" }));
+            results.beforeSessionSwitch = Agent.completionState;
+            Agent.handleEvent(JSON.stringify({ type: "state", sessionId: "s2", busy: false }));
+            results.afterSessionSwitch = Agent.completionState;
+
+            // 11. Theme semantic completion tokens are defined valid colors
+            results.hasSuccessToken =
+                Theme.success !== undefined && Theme.success.a > 0 &&
+                Theme.successSoft !== undefined && Theme.successSoft.a > 0 && Theme.successSoft.a < 1 &&
+                Theme.warningSoft !== undefined && Theme.warningSoft.a > 0 && Theme.warningSoft.a < 1;
+
+            console.log("QML_RESULTS:" + JSON.stringify(results));
+            Qt.quit();
+        }
+    }
+}
+EOF
+
+  if ! env -u HYPRLAND_INSTANCE_SIGNATURE -u QUICKSHELL_CONFIG \
+    QT_QPA_PLATFORM=offscreen \
+    PATH="$S2_QML/bin:$PATH" \
+    XDG_CONFIG_HOME="$S2_QML/config" \
+    XDG_DATA_HOME="$S2_QML/data" \
+    XDG_STATE_HOME="$S2_QML/state" \
+    XDG_RUNTIME_DIR="$S2_QML/run" \
+    KNIT_RUNTIME_DIR="$S2_QML/run/knit" \
+    timeout 15 qs -p "$S2_QML" >"$S2_QML/out.log" 2>&1; then
+    cat "$S2_QML/out.log" >&2
+    fail "offscreen QML completion suite failed to run"
+  fi
+
+  python3 - "$S2_QML/out.log" <<'PY' || fail "offscreen QML completion assertions failed"
+import json, sys
+
+marker = "QML_RESULTS:"
+payload = None
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        idx = line.find(marker)
+        if idx != -1:
+            payload = json.loads(line[idx + len(marker):].strip())
+            break
+
+if payload is None:
+    sys.stderr.write("missing QML_RESULTS output\n")
+    sys.exit(1)
+
+expected = {
+    "startedBusy": True,
+    "startedCompletion": "",
+    "closedDoneState": "done",
+    "closedDoneUnread": True,
+    "afterTrailingState": "done",
+    "afterOpenPrompt": "",
+    "afterOpenUnread": False,
+    "openDoneState": "",
+    "closedErrorState": "error",
+    "closedErrorUnread": True,
+    "afterManualClear": "",
+    "closedAuthErrorState": "error",
+    "closedCancelledState": "",
+    "beforeNextPrompt": "done",
+    "afterNextPromptStart": "",
+    "pickingFilesDone": "done",
+    "afterPickingFilesClosed": "",
+    "beforeSessionSwitch": "done",
+    "afterSessionSwitch": "",
+    "hasSuccessToken": True,
+}
+for k, want in expected.items():
+    got = payload.get(k)
+    if got != want:
+        sys.stderr.write(f"mismatch for {k}: got {got!r}, want {want!r}\nfull={payload}\n")
+        sys.exit(1)
+PY
+  log "Suite 2b PASSED"
+elif [[ "$LIVE_MODE" -eq 1 ]]; then
+  fail "qs is required for --live mode"
+else
+  log "Skipping Suite 2b (qs not in PATH)"
+fi
+
+# =============================================================================
 # Suite 3 (optional --live): Real Quickshell + Hyprland smoke test
 # =============================================================================
 if [[ "$LIVE_MODE" -eq 1 ]]; then
@@ -522,7 +698,7 @@ PY
   }
 
   # Poll until real qs IPC responds and connects to knit.sock.
-  wait_for_ipc_state "not d.get('previewing') and d.get('agentConnected') is True" "initial live state"
+  wait_for_ipc_state "not d.get('previewing') and d.get('agentConnected') is True and d.get('agentCompletionState') == '' and d.get('agentHasUnreadCompletion') is False" "initial live state"
 
   # Preview a valid user widget AND a deliberately broken user widget to confirm
   # error-isolated UserWidgetSlot keeps the shell alive.

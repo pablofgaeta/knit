@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -158,6 +159,86 @@ func (c *Client) LoadSession(ctx context.Context, params LoadSessionParams) erro
 		params.MCPServers = []MCPServer{}
 	}
 	return c.call(ctx, "session/load", params, nil)
+}
+
+// SetMode switches the active ACP session mode via session/set_mode.
+func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) error {
+	if sessionID == "" {
+		return errors.New("sessionId is required")
+	}
+	if strings.TrimSpace(modeID) == "" {
+		return errors.New("modeId is required")
+	}
+	return c.call(ctx, "session/set_mode", SetSessionModeParams{
+		SessionID: sessionID,
+		ModeID:    strings.TrimSpace(modeID),
+	}, nil)
+}
+
+// ApplyPreferredMode requests modeID via session/set_mode when the agent advertised
+// it in session/new. Servers that do not advertise modes, do not offer modeID, already
+// run in modeID, or return JSON-RPC method-not-found are treated as clean no-ops.
+func (c *Client) ApplyPreferredMode(ctx context.Context, sess *NewSessionResult, modeID string) error {
+	want := strings.TrimSpace(modeID)
+	if want == "" || sess == nil || sess.Modes == nil {
+		return nil
+	}
+	canonical, ok := sess.Modes.FindMode(want)
+	if !ok {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(sess.Modes.CurrentModeID), canonical) {
+		return nil
+	}
+	err := c.SetMode(ctx, sess.SessionID, canonical)
+	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == ErrMethodNotFoundCode {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// SetModel switches the active ACP session model via session/set_model.
+func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error {
+	if sessionID == "" {
+		return errors.New("sessionId is required")
+	}
+	if strings.TrimSpace(modelID) == "" {
+		return errors.New("modelId is required")
+	}
+	return c.call(ctx, "session/set_model", SetSessionModelParams{
+		SessionID: sessionID,
+		ModelID:   strings.TrimSpace(modelID),
+	}, nil)
+}
+
+// ApplyPreferredModel requests modelID via session/set_model when the agent advertised
+// it in session/new. Servers that do not advertise models, do not offer modelID, already
+// run modelID, or return JSON-RPC method-not-found are treated as clean no-ops.
+func (c *Client) ApplyPreferredModel(ctx context.Context, sess *NewSessionResult, modelID string) error {
+	want := strings.TrimSpace(modelID)
+	if want == "" || sess == nil || sess.Models == nil {
+		return nil
+	}
+	canonical, ok := sess.Models.FindModel(want)
+	if !ok {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(sess.Models.CurrentModelID), canonical) {
+		return nil
+	}
+	err := c.SetModel(ctx, sess.SessionID, canonical)
+	if err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == ErrMethodNotFoundCode {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // Prompt sends a user turn (text and/or image blocks) and blocks until the turn completes.

@@ -51,6 +51,26 @@ func (p *fakePeer) readMsg() (rpcEnvelope, error) {
 	return env, nil
 }
 
+func TestPermissionRequestUnmarshalsLocations(t *testing.T) {
+	raw := `{
+		"sessionId": "sess_1",
+		"toolCall": {
+			"toolCallId": "tc_1",
+			"title": "Edit Clock.qml",
+			"kind": "edit",
+			"locations": [{"path": "/home/u/.local/share/knit/draft/widgets/Clock.qml", "line": 12}]
+		},
+		"options": [{"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"}]
+	}`
+	var req PermissionRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(req.ToolCall.Locations) != 1 || req.ToolCall.Locations[0].Path != "/home/u/.local/share/knit/draft/widgets/Clock.qml" || req.ToolCall.Locations[0].Line != 12 {
+		t.Fatalf("unexpected locations: %+v", req.ToolCall.Locations)
+	}
+}
+
 func (p *fakePeer) writeJSON(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -487,4 +507,227 @@ func TestDefaultCommandUsesEnvOverrideOrAgy(t *testing.T) {
 	if got := DefaultCommand(); !reflect.DeepEqual(got, []string{"claude-code", "--acp"}) {
 		t.Fatalf("got %v, want [claude-code --acp]", got)
 	}
+}
+
+func TestNewSessionDecodesModesAndApplyPreferredMode(t *testing.T) {
+	t.Run("sets advertised mode", func(t *testing.T) {
+		tr, peer := newPipePair()
+		defer peer.close()
+
+		client, err := NewClient(ClientOptions{Transport: tr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		var gotMode SetSessionModeParams
+		go func() {
+			newReq, err := peer.readMsg()
+			if err != nil {
+				t.Errorf("read session/new: %v", err)
+				return
+			}
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(newReq.ID),
+				"result": map[string]any{
+					"sessionId": "sess_mode",
+					"modes": map[string]any{
+						"currentModeId": "default",
+						"availableModes": []map[string]any{
+							{"id": "default", "name": "Default"},
+							{"id": "auto", "name": "Auto"},
+						},
+					},
+				},
+			})
+
+			setReq, err := peer.readMsg()
+			if err != nil {
+				t.Errorf("read session/set_mode: %v", err)
+				return
+			}
+			if setReq.Method != "session/set_mode" {
+				t.Errorf("method = %q, want session/set_mode", setReq.Method)
+			}
+			_ = json.Unmarshal(setReq.Params, &gotMode)
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(setReq.ID),
+				"result":  map[string]any{},
+			})
+		}()
+
+		ctx := context.Background()
+		sess, err := client.NewSession(ctx, NewSessionParams{CWD: "/tmp"})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		if sess.Modes == nil || sess.Modes.CurrentModeID != "default" || len(sess.Modes.AvailableModes) != 2 {
+			t.Fatalf("unexpected modes: %+v", sess.Modes)
+		}
+		if err := client.ApplyPreferredMode(ctx, sess, "AUTO"); err != nil {
+			t.Fatalf("ApplyPreferredMode: %v", err)
+		}
+		if gotMode.SessionID != "sess_mode" || gotMode.ModeID != "auto" {
+			t.Fatalf("got set_mode params %+v, want {sess_mode auto}", gotMode)
+		}
+	})
+
+	t.Run("skips when already active or unadvertised and ignores method not found", func(t *testing.T) {
+		tr, peer := newPipePair()
+		defer peer.close()
+
+		client, err := NewClient(ClientOptions{Transport: tr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		ctx := context.Background()
+		sess := &NewSessionResult{
+			SessionID: "sess_1",
+			Modes: &SessionModeState{
+				CurrentModeID: "auto",
+				AvailableModes: []SessionMode{
+					{ID: "default", Name: "Default"},
+					{ID: "auto", Name: "Auto"},
+				},
+			},
+		}
+		// Already active -> no RPC sent.
+		if err := client.ApplyPreferredMode(ctx, sess, "auto"); err != nil {
+			t.Fatalf("already active returned error: %v", err)
+		}
+		// Unadvertised -> no RPC sent.
+		if err := client.ApplyPreferredMode(ctx, sess, "yolo"); err != nil {
+			t.Fatalf("unadvertised returned error: %v", err)
+		}
+		// Method not found (-32601) -> ignored cleanly.
+		sess.Modes.CurrentModeID = "default"
+		go func() {
+			req, err := peer.readMsg()
+			if err != nil {
+				return
+			}
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(req.ID),
+				"error":   map[string]any{"code": ErrMethodNotFoundCode, "message": "method not found"},
+			})
+		}()
+		if err := client.ApplyPreferredMode(ctx, sess, "auto"); err != nil {
+			t.Fatalf("method not found should be ignored, got %v", err)
+		}
+	})
+}
+
+func TestNewSessionDecodesModelsAndApplyPreferredModel(t *testing.T) {
+	t.Run("sets advertised model", func(t *testing.T) {
+		tr, peer := newPipePair()
+		defer peer.close()
+
+		client, err := NewClient(ClientOptions{Transport: tr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		var gotModel SetSessionModelParams
+		go func() {
+			newReq, err := peer.readMsg()
+			if err != nil {
+				t.Errorf("read session/new: %v", err)
+				return
+			}
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(newReq.ID),
+				"result": map[string]any{
+					"sessionId": "sess_model",
+					"models": map[string]any{
+						"currentModelId": "gemini-4-neon-high",
+						"availableModels": []map[string]any{
+							{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+							{"modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)"},
+						},
+					},
+				},
+			})
+
+			setReq, err := peer.readMsg()
+			if err != nil {
+				t.Errorf("read session/set_model: %v", err)
+				return
+			}
+			if setReq.Method != "session/set_model" {
+				t.Errorf("method = %q, want session/set_model", setReq.Method)
+			}
+			_ = json.Unmarshal(setReq.Params, &gotModel)
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(setReq.ID),
+				"result":  map[string]any{},
+			})
+		}()
+
+		ctx := context.Background()
+		sess, err := client.NewSession(ctx, NewSessionParams{CWD: "/tmp"})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		if sess.Models == nil || sess.Models.CurrentModelID != "gemini-4-neon-high" || len(sess.Models.AvailableModels) != 2 {
+			t.Fatalf("unexpected models: %+v", sess.Models)
+		}
+		if err := client.ApplyPreferredModel(ctx, sess, "GEMINI-HELIUM-MEDIUM"); err != nil {
+			t.Fatalf("ApplyPreferredModel: %v", err)
+		}
+		if gotModel.SessionID != "sess_model" || gotModel.ModelID != "gemini-helium-medium" {
+			t.Fatalf("got set_model params %+v, want {sess_model gemini-helium-medium}", gotModel)
+		}
+	})
+
+	t.Run("skips when already active or unadvertised and ignores method not found", func(t *testing.T) {
+		tr, peer := newPipePair()
+		defer peer.close()
+
+		client, err := NewClient(ClientOptions{Transport: tr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		ctx := context.Background()
+		sess := &NewSessionResult{
+			SessionID: "sess_1",
+			Models: &SessionModelState{
+				CurrentModelID: "gemini-helium-medium",
+				AvailableModels: []SessionModel{
+					{ModelID: "gemini-4-neon-high", Name: "Gemini Neon (High)"},
+					{ModelID: "gemini-helium-medium", Name: "Gemini Helium (Medium)"},
+				},
+			},
+		}
+		if err := client.ApplyPreferredModel(ctx, sess, "gemini-helium-medium"); err != nil {
+			t.Fatalf("already active returned error: %v", err)
+		}
+		if err := client.ApplyPreferredModel(ctx, sess, "unknown-model"); err != nil {
+			t.Fatalf("unadvertised returned error: %v", err)
+		}
+		sess.Models.CurrentModelID = "gemini-4-neon-high"
+		go func() {
+			req, err := peer.readMsg()
+			if err != nil {
+				return
+			}
+			_ = peer.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(req.ID),
+				"error":   map[string]any{"code": ErrMethodNotFoundCode, "message": "method not found"},
+			})
+		}()
+		if err := client.ApplyPreferredModel(ctx, sess, "gemini-helium-medium"); err != nil {
+			t.Fatalf("method not found should be ignored, got %v", err)
+		}
+	})
 }

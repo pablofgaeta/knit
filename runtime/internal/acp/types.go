@@ -102,9 +102,95 @@ type NewSessionParams struct {
 	MCPServers []MCPServer `json:"mcpServers"`
 }
 
+// SessionMode describes an advertised ACP session mode (e.g. default, auto, plan).
+type SessionMode struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionModeState holds the active and available modes returned by session/new.
+type SessionModeState struct {
+	CurrentModeID  string        `json:"currentModeId,omitempty"`
+	AvailableModes []SessionMode `json:"availableModes,omitempty"`
+}
+
+// FindMode looks up modeID in AvailableModes (exact match first, then case-insensitive)
+// and returns the canonical advertised mode ID.
+func (s *SessionModeState) FindMode(modeID string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(modeID)
+	if want == "" {
+		return "", false
+	}
+	for _, m := range s.AvailableModes {
+		if m.ID == want {
+			return m.ID, true
+		}
+	}
+	for _, m := range s.AvailableModes {
+		if strings.EqualFold(strings.TrimSpace(m.ID), want) {
+			return m.ID, true
+		}
+	}
+	return "", false
+}
+
+// SetSessionModeParams are sent in session/set_mode.
+type SetSessionModeParams struct {
+	SessionID string `json:"sessionId"`
+	ModeID    string `json:"modeId"`
+}
+
+// SessionModel describes an advertised ACP session model.
+type SessionModel struct {
+	ModelID     string `json:"modelId"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionModelState holds the active and available models returned by session/new.
+type SessionModelState struct {
+	CurrentModelID  string         `json:"currentModelId,omitempty"`
+	AvailableModels []SessionModel `json:"availableModels,omitempty"`
+}
+
+// FindModel looks up modelID in AvailableModels (exact match first, then case-insensitive)
+// and returns the canonical advertised model ID.
+func (s *SessionModelState) FindModel(modelID string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(modelID)
+	if want == "" {
+		return "", false
+	}
+	for _, m := range s.AvailableModels {
+		if m.ModelID == want {
+			return m.ModelID, true
+		}
+	}
+	for _, m := range s.AvailableModels {
+		if strings.EqualFold(strings.TrimSpace(m.ModelID), want) {
+			return m.ModelID, true
+		}
+	}
+	return "", false
+}
+
+// SetSessionModelParams are sent in session/set_model.
+type SetSessionModelParams struct {
+	SessionID string `json:"sessionId"`
+	ModelID   string `json:"modelId"`
+}
+
 // NewSessionResult is returned by session/new.
 type NewSessionResult struct {
-	SessionID string `json:"sessionId"`
+	SessionID string             `json:"sessionId"`
+	Modes     *SessionModeState  `json:"modes,omitempty"`
+	Models    *SessionModelState `json:"models,omitempty"`
 }
 
 // LoadSessionParams are sent in session/load.
@@ -260,13 +346,20 @@ type PermissionOption struct {
 	Kind     string `json:"kind,omitempty"`
 }
 
+// ToolCallLocation identifies a file path (and optional line) referenced by a tool call.
+type ToolCallLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitempty"`
+}
+
 // PermissionToolCall summarizes the tool call requesting user approval.
 type PermissionToolCall struct {
-	ToolCallID string          `json:"toolCallId"`
-	Title      string          `json:"title"`
-	Kind       string          `json:"kind,omitempty"`
-	Status     string          `json:"status,omitempty"`
-	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	ToolCallID string             `json:"toolCallId"`
+	Title      string             `json:"title"`
+	Kind       string             `json:"kind,omitempty"`
+	Status     string             `json:"status,omitempty"`
+	Locations  []ToolCallLocation `json:"locations,omitempty"`
+	RawInput   json.RawMessage    `json:"rawInput,omitempty"`
 }
 
 // PermissionRequest is sent by the agent via session/request_permission.

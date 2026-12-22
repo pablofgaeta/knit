@@ -13,8 +13,15 @@ IpcHandler {
             schemaVersion: Theme.schemaVersion,
             colorScheme: Theme.colorScheme,
             activeWallpaper: Theme.activeWallpaper,
+            previewing: Theme.previewing,
+            activeSnapshot: Theme.activeSnapshot,
+            lastRecovery: Theme.lastRecovery,
+            userWidgets: Theme.userWidgets,
             barVisible: ShellState.barVisible,
             drawerOpen: ShellState.drawerOpen,
+            promptOpen: ShellState.promptOpen,
+            agentConnected: Agent.connected,
+            agentBusy: Agent.busy,
             focusedWorkspaceId: Compositor.focusedWorkspaceId,
             activeApp: Compositor.activeApp,
             activeTitle: Compositor.activeTitle,
@@ -31,6 +38,16 @@ IpcHandler {
 
     function setDrawer(open: bool): string {
         ShellState.setDrawerOpen(open);
+        return state();
+    }
+
+    function togglePrompt(): string {
+        ShellState.togglePrompt();
+        return state();
+    }
+
+    function setPrompt(open: bool): string {
+        ShellState.setPromptOpen(open);
         return state();
     }
 

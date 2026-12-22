@@ -1,6 +1,11 @@
-# knit
-
-A NixOS desktop that's easy to customize without being easy to break.
+<div align="center">
+  <h1>
+    <img src="assets/icons/knit.png" alt="knit icon" width="96" />
+    <br />
+    knit
+  </h1>
+  <p>A NixOS desktop that's easy to customize without being easy to break.</p>
+</div>
 
 Most desktops force a choice: stay locked into rigid defaults so updates don't break things, or tweak everything by hand and risk breaking your setup. `knit` separates the underlying system from your personal layer so you can reshape how your desktop looks and behaves in real time, preview changes safely, and roll back whenever you want.
 

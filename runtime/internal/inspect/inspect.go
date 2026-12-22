@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/pablofgaeta/knit/runtime/internal/config"
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 )
 
@@ -26,9 +27,11 @@ type ShotOptions struct {
 	Region     string
 }
 
-// Inspector queries the live Wayland desktop and Quickshell IPC bridge.
+// Inspector queries the live Wayland desktop and shell IPC bridge.
 type Inspector struct {
 	Runner      execx.Runner
+	Compositor  string
+	Shell       string
 	DevPathFile string
 	ConfigEnv   string
 }
@@ -49,6 +52,9 @@ func (i Inspector) resolveConfigPath() string {
 
 // IPC invokes a method on Quickshell's AgentBridge IpcHandler.
 func (i Inspector) IPC(ctx context.Context, method string, args ...string) (string, error) {
+	if i.Shell == config.ShellNone {
+		return "", errors.New("shell backend is disabled")
+	}
 	if method == "" {
 		return "", errors.New("ipc method is required")
 	}
@@ -77,20 +83,24 @@ func (i Inspector) State(ctx context.Context) StateReport {
 		Shell:           json.RawMessage("null"),
 	}
 
-	if _, err := i.Runner.LookPath("hyprctl"); err == nil {
-		if raw := i.jsonOrNull(ctx, "hyprctl", "monitors", "-j"); raw != nil {
-			report.Monitors = raw
-		}
-		if raw := i.jsonOrNull(ctx, "hyprctl", "layers", "-j"); raw != nil {
-			report.Layers = raw
-		}
-		if raw := i.jsonOrNull(ctx, "hyprctl", "activeworkspace", "-j"); raw != nil {
-			report.ActiveWorkspace = raw
+	if i.Compositor != config.CompositorNone {
+		if _, err := i.Runner.LookPath("hyprctl"); err == nil {
+			if raw := i.jsonOrNull(ctx, "hyprctl", "monitors", "-j"); raw != nil {
+				report.Monitors = raw
+			}
+			if raw := i.jsonOrNull(ctx, "hyprctl", "layers", "-j"); raw != nil {
+				report.Layers = raw
+			}
+			if raw := i.jsonOrNull(ctx, "hyprctl", "activeworkspace", "-j"); raw != nil {
+				report.ActiveWorkspace = raw
+			}
 		}
 	}
 
-	if out, err := i.IPC(ctx, "state"); err == nil && json.Valid([]byte(out)) {
-		report.Shell = json.RawMessage(out)
+	if i.Shell != config.ShellNone {
+		if out, err := i.IPC(ctx, "state"); err == nil && json.Valid([]byte(out)) {
+			report.Shell = json.RawMessage(out)
+		}
 	}
 
 	return report
@@ -104,7 +114,7 @@ func (i Inspector) Shot(ctx context.Context, opts ShotOptions) (string, error) {
 	}
 
 	region := opts.Region
-	if opts.BarOnly && region == "" {
+	if opts.BarOnly && region == "" && i.Compositor != config.CompositorNone {
 		if _, err := i.Runner.LookPath("hyprctl"); err == nil {
 			if out, err := i.Runner.Run(ctx, "hyprctl", "layers", "-j"); err == nil {
 				region = extractLayerRegion(out, "shell-bar")

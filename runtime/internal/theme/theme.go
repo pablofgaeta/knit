@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/pablofgaeta/knit/runtime/internal/config"
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 )
 
@@ -25,24 +26,18 @@ type Defaults struct {
 
 // LoadDefaults reads theme defaults from path, returning zero Defaults if missing or invalid.
 func LoadDefaults(path string) Defaults {
-	if path == "" {
-		return Defaults{}
+	cfg := config.Load(path)
+	return Defaults{
+		LightWallpaper: cfg.LightWallpaper,
+		DarkWallpaper:  cfg.DarkWallpaper,
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Defaults{}
-	}
-	var d Defaults
-	if err := json.Unmarshal(data, &d); err != nil {
-		return Defaults{}
-	}
-	return d
 }
 
-// Applier synchronizes portal color-scheme, wallpaper, and Hyprland borders.
+// Applier synchronizes portal color-scheme, wallpaper, and compositor borders.
 type Applier struct {
 	Runner         execx.Runner
 	FileExists     func(string) bool
+	Compositor     string
 	LightWallpaper string
 	DarkWallpaper  string
 }
@@ -70,6 +65,10 @@ func (a Applier) Apply(ctx context.Context, scheme Scheme, wallpaperOverride str
 
 	if _, err := a.Runner.LookPath("dconf"); err == nil {
 		_, _ = a.Runner.Run(ctx, "dconf", "write", "/org/gnome/desktop/interface/color-scheme", dconfScheme)
+	}
+
+	if a.Compositor == config.CompositorNone {
+		return nil
 	}
 
 	if _, err := a.Runner.LookPath("hyprctl"); err != nil {

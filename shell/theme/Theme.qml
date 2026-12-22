@@ -8,27 +8,86 @@ Singleton {
     id: root
 
     readonly property string homeDir: Quickshell.env("HOME") || ""
+    readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (homeDir + "/.config")
     readonly property string dataHome: Quickshell.env("XDG_DATA_HOME") || (homeDir + "/.local/share")
+    readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (homeDir + "/.local/state")
+    readonly property string defaultsFilePath: configHome + "/knit/defaults.json"
     readonly property string userActiveDir: dataHome + "/knit/active"
-    readonly property string defaultLightWallpaper: Quickshell.env("KNIT_LIGHT_WALLPAPER") || ""
-    readonly property string defaultDarkWallpaper: Quickshell.env("KNIT_DARK_WALLPAPER") || ""
+    readonly property string stateFilePath: stateHome + "/knit/state.json"
+    readonly property string overlayStatusPath: stateHome + "/knit/overlay.json"
+    readonly property string overlayPrefsPath: userActiveDir + "/prefs.json"
+    readonly property string defaultLightWallpaper: Quickshell.env("KNIT_LIGHT_WALLPAPER") || _defaultFileLightWallpaper
+    readonly property string defaultDarkWallpaper: Quickshell.env("KNIT_DARK_WALLPAPER") || _defaultFileDarkWallpaper
 
+    // Read-only declarative defaults written by Home Manager (~/.config/knit/defaults.json).
     FileView {
-        id: prefsFile
-        path: Quickshell.statePath("prefs.json")
+        id: defaultsFile
+        path: root.defaultsFilePath
+        preload: true
+        printErrors: false
+        watchChanges: true
+        onLoaded: root._parseDefaults()
+        onLoadFailed: {
+            root._defaultFileLightWallpaper = "";
+            root._defaultFileDarkWallpaper = "";
+        }
+        onFileChanged: reload()
+    }
+
+    // Mutable runtime state (quick polarity & wallpaper toggles, outside snapshot history).
+    FileView {
+        id: stateFile
+        path: root.stateFilePath
+        printErrors: false
         watchChanges: true
         onFileChanged: reload()
-        onLoaded: root.syncSystemTheme()
-        onLoadFailed: root.syncSystemTheme()
+        onLoaded: {
+            root._stateReady = true;
+            root.syncSystemTheme();
+        }
+        onLoadFailed: {
+            root._stateReady = true;
+            root.syncSystemTheme();
+        }
         onAdapterUpdated: writeAdapter()
 
         JsonAdapter {
-            id: prefs
+            id: state
             property int schemaVersion: 1
             property string colorScheme: "dark"
             property string lightWallpaper: ""
             property string darkWallpaper: ""
-            property var userWidgets: []
+        }
+    }
+
+    // Read-only structural overlay preferences from ~/.local/share/knit/active/prefs.json.
+    FileView {
+        id: overlayPrefsFile
+        path: root.overlayPrefsPath
+        preload: true
+        printErrors: false
+        watchChanges: true
+        onLoaded: root._parseOverlayPrefs()
+        onLoadFailed: root._userWidgets = []
+        onFileChanged: reload()
+    }
+
+    // Read-only overlay lifecycle status written atomically by `knit` (preview/recovery state).
+    FileView {
+        id: overlayStatusFile
+        path: root.overlayStatusPath
+        printErrors: false
+        watchChanges: true
+        onFileChanged: {
+            root._hasDaemonOverlay = false;
+            reload();
+        }
+
+        JsonAdapter {
+            id: overlayStatus
+            property bool previewing: false
+            property string activeSnapshot: ""
+            property string lastRecovery: ""
         }
     }
 
@@ -36,13 +95,27 @@ Singleton {
         id: themeSync
     }
 
-    readonly property int schemaVersion: prefs.schemaVersion
-    // Universal OS polarity: "light" | "dark"
-    readonly property string colorScheme: prefs.colorScheme
-    readonly property var userWidgets: prefs.userWidgets ?? []
+    property bool _stateReady: false
+    property string _defaultFileLightWallpaper: ""
+    property string _defaultFileDarkWallpaper: ""
+    property var _userWidgets: []
+    property bool _hasDaemonOverlay: false
+    property bool _daemonPreviewing: false
+    property string _daemonActiveSnapshot: ""
+    property string _daemonLastRecovery: ""
+    property string _lastSyncedScheme: ""
+    property string _lastSyncedWallpaper: ""
 
-    readonly property string lightWallpaper: prefs.lightWallpaper || defaultLightWallpaper
-    readonly property string darkWallpaper: prefs.darkWallpaper || defaultDarkWallpaper
+    readonly property int schemaVersion: state.schemaVersion
+    // Universal OS polarity: "light" | "dark"
+    readonly property string colorScheme: state.colorScheme
+    readonly property var userWidgets: root._userWidgets
+    readonly property bool previewing: _hasDaemonOverlay ? _daemonPreviewing : overlayStatus.previewing
+    readonly property string activeSnapshot: _hasDaemonOverlay ? _daemonActiveSnapshot : overlayStatus.activeSnapshot
+    readonly property string lastRecovery: _hasDaemonOverlay ? _daemonLastRecovery : overlayStatus.lastRecovery
+
+    readonly property string lightWallpaper: state.lightWallpaper || defaultLightWallpaper
+    readonly property string darkWallpaper: state.darkWallpaper || defaultDarkWallpaper
     readonly property string activeWallpaper: isLight ? lightWallpaper : darkWallpaper
 
     readonly property bool isLight: colorScheme === "light"
@@ -53,6 +126,7 @@ Singleton {
     readonly property string fontSerif: "IBM Plex Serif"
     readonly property string fontMono: "JetBrainsMono Nerd Font"
 
+    readonly property int text2xs: 10
     readonly property int textXs: 11
     readonly property int textSm: 12
     readonly property int textMd: 13
@@ -61,16 +135,35 @@ Singleton {
 
     // Default frosted editorial theme tokens (Light & Dark)
     readonly property color surface: isLight
-        ? Qt.rgba(0.95, 0.97, 1.0, 0.26)
-        : Qt.rgba(0.76, 0.80, 0.88, 0.13)
+        ? Qt.rgba(0.96, 0.95, 0.93, 0.62)
+        : Qt.rgba(0.09, 0.09, 0.11, 0.74)
 
     readonly property color surfaceElevated: isLight
-        ? Qt.rgba(0.94, 0.97, 1.0, 0.40)
-        : Qt.rgba(0.10, 0.12, 0.16, 0.58)
+        ? Qt.rgba(0.96, 0.95, 0.93, 0.80)
+        : Qt.rgba(0.10, 0.10, 0.12, 0.84)
+
+    // High-legibility warm overlay surface for reading-heavy dialogs (e.g. PromptBar)
+    readonly property color surfaceOverlay: isLight
+        ? Qt.rgba(0.97, 0.96, 0.94, 0.94)
+        : Qt.rgba(0.11, 0.11, 0.13, 0.93)
+
+    readonly property color surfaceOverlayInner: isLight
+        ? Qt.rgba(0.08, 0.07, 0.06, 0.05)
+        : Qt.rgba(0.96, 0.94, 0.90, 0.06)
+
+    readonly property color surfaceOverlayBorder: isLight
+        ? Qt.rgba(0.10, 0.09, 0.08, 0.14)
+        : Qt.rgba(0.95, 0.92, 0.87, 0.14)
+
+    readonly property color scrim: isLight
+        ? Qt.rgba(0.08, 0.07, 0.06, 0.16)
+        : Qt.rgba(0.03, 0.03, 0.04, 0.36)
+
+    readonly property color inkOnAccent: isLight ? "#FBF9F6" : "#181512"
 
     readonly property color glassSheenTop: isLight
-        ? Qt.rgba(1.0, 1.0, 1.0, 0.14)
-        : Qt.rgba(0.90, 0.94, 1.0, 0.09)
+        ? Qt.rgba(1.0, 1.0, 1.0, 0.18)
+        : Qt.rgba(0.96, 0.94, 0.90, 0.05)
 
     readonly property color surfaceHover: isLight
         ? Qt.rgba(0.08, 0.09, 0.11, 0.08)
@@ -81,8 +174,8 @@ Singleton {
         : Qt.rgba(0.95, 0.96, 1.0, 0.15)
 
     readonly property color hairline: isLight
-        ? Qt.rgba(1.0, 1.0, 1.0, 0.34)
-        : Qt.rgba(0.92, 0.95, 1.0, 0.20)
+        ? Qt.rgba(0.12, 0.11, 0.10, 0.14)
+        : Qt.rgba(0.95, 0.92, 0.87, 0.16)
 
     readonly property color dividerColor: isLight
         ? Qt.rgba(0.10, 0.10, 0.12, 0.15)
@@ -107,6 +200,7 @@ Singleton {
     readonly property int barRadius: 10
     readonly property int barTotalHeight: barHeight + barMarginTop
 
+    readonly property int radiusXs: 4
     readonly property int radiusSm: 6
     readonly property int radiusMd: 10
     readonly property int radiusLg: 14
@@ -121,7 +215,69 @@ Singleton {
     readonly property int animMedium: 220
     readonly property int animSlow: 300
 
+    function _parseDefaults(): void {
+        try {
+            const raw = defaultsFile.text();
+            if (!raw || raw.trim().length === 0) {
+                root._defaultFileLightWallpaper = "";
+                root._defaultFileDarkWallpaper = "";
+                return;
+            }
+            const parsed = JSON.parse(raw);
+            root._defaultFileLightWallpaper = (parsed && typeof parsed.lightWallpaper === "string") ? parsed.lightWallpaper : "";
+            root._defaultFileDarkWallpaper = (parsed && typeof parsed.darkWallpaper === "string") ? parsed.darkWallpaper : "";
+            if (root._stateReady)
+                root.syncSystemTheme();
+        } catch (e) {
+            console.warn("knit: failed to parse defaults.json:", e);
+            root._defaultFileLightWallpaper = "";
+            root._defaultFileDarkWallpaper = "";
+        }
+    }
+
+    function _parseOverlayPrefs(): void {
+        try {
+            const raw = overlayPrefsFile.text();
+            if (!raw || raw.trim().length === 0) {
+                root._userWidgets = [];
+                return;
+            }
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.userWidgets)) {
+                root._userWidgets = parsed.userWidgets.map(w => String(w));
+            } else {
+                root._userWidgets = [];
+            }
+        } catch (e) {
+            console.warn("knit: failed to parse overlay prefs.json:", e);
+            root._userWidgets = [];
+        }
+    }
+
+    function syncOverlayState(isPreviewing: bool, snapshot: string, recovery: string): void {
+        _hasDaemonOverlay = true;
+        _daemonPreviewing = isPreviewing;
+        _daemonActiveSnapshot = snapshot;
+        _daemonLastRecovery = recovery;
+        overlayPrefsFile.reload();
+        overlayStatusFile.reload();
+    }
+
+    function clearDaemonOverlay(): void {
+        _hasDaemonOverlay = false;
+        overlayStatusFile.reload();
+    }
+
+    function reloadOverlay(): void {
+        overlayPrefsFile.reload();
+        overlayStatusFile.reload();
+    }
+
     function syncSystemTheme(): void {
+        if (root.colorScheme === _lastSyncedScheme && root.activeWallpaper === _lastSyncedWallpaper)
+            return;
+        _lastSyncedScheme = root.colorScheme;
+        _lastSyncedWallpaper = root.activeWallpaper;
         themeSync.running = false;
         const cmd = ["knit", "theme", root.colorScheme];
         if (root.activeWallpaper.length > 0)
@@ -133,7 +289,7 @@ Singleton {
     function setColorScheme(scheme: string): bool {
         if (scheme !== "light" && scheme !== "dark")
             return false;
-        prefs.colorScheme = scheme;
+        state.colorScheme = scheme;
         syncSystemTheme();
         return true;
     }
@@ -144,9 +300,9 @@ Singleton {
 
     function setWallpaper(scheme: string, path: string): bool {
         if (scheme === "light")
-            prefs.lightWallpaper = path;
+            state.lightWallpaper = path;
         else if (scheme === "dark")
-            prefs.darkWallpaper = path;
+            state.darkWallpaper = path;
         else
             return false;
         if (scheme === colorScheme)

@@ -17,6 +17,28 @@ const (
 	Dark  Scheme = "dark"
 )
 
+// Defaults holds declarative theme defaults written by Home Manager (~/.config/knit/defaults.json).
+type Defaults struct {
+	LightWallpaper string `json:"lightWallpaper"`
+	DarkWallpaper  string `json:"darkWallpaper"`
+}
+
+// LoadDefaults reads theme defaults from path, returning zero Defaults if missing or invalid.
+func LoadDefaults(path string) Defaults {
+	if path == "" {
+		return Defaults{}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Defaults{}
+	}
+	var d Defaults
+	if err := json.Unmarshal(data, &d); err != nil {
+		return Defaults{}
+	}
+	return d
+}
+
 // Applier synchronizes portal color-scheme, wallpaper, and Hyprland borders.
 type Applier struct {
 	Runner         execx.Runner

@@ -26,6 +26,7 @@ import (
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/policy"
 	"github.com/pablofgaeta/knit/runtime/internal/theme"
+	"github.com/pablofgaeta/knit/runtime/internal/transcript"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 	"github.com/pablofgaeta/knit/runtime/internal/watchdog"
 )
@@ -79,6 +80,8 @@ func run(args []string) error {
 		return runSupervisor(ctx, layout, runner, args[1:])
 	case "ask":
 		return runAsk(ctx, layout, args[1:])
+	case "logs":
+		return runLogs(layout, args[1:])
 	case "user":
 		return runUser(ctx, layout, runner, args[1:])
 	default:
@@ -358,6 +361,11 @@ func runSupervisorWith(ctx context.Context, layout paths.Layout, runner execx.Ru
 		ShellDir:  contextSpec.ShellDir,
 	})
 
+	transcripts := transcript.NewStore(transcript.Config{
+		Dir: layout.TranscriptsDir(),
+	})
+	_ = transcripts.Prune("")
+
 	srv := daemon.NewServer(daemon.Config{
 		SocketPath:             layout.SocketFile(),
 		WorkDir:                layout.DraftDir(),
@@ -374,6 +382,7 @@ func runSupervisorWith(ctx context.Context, layout paths.Layout, runner execx.Ru
 		OnOverlayChanged: func(c context.Context, ch userstore.OverlayChanges) {
 			reloadLiveDesktop(c, layout, runner, cfg, shellDir, ch)
 		},
+		Transcripts: transcripts,
 	})
 	daemonCtx, cancelDaemon := context.WithCancel(ctx)
 	defer cancelDaemon()
@@ -1266,6 +1275,146 @@ func printJSON(v any) error {
 	return enc.Encode(v)
 }
 
+func runLogs(layout paths.Layout, args []string) error {
+	store := transcript.NewStore(transcript.Config{
+		Dir: layout.TranscriptsDir(),
+	})
+	return runLogsIO(store, args, os.Stdout)
+}
+
+func runLogsIO(store *transcript.Store, args []string, stdout io.Writer) error {
+	var (
+		listMode        bool
+		jsonMode        bool
+		includeThoughts bool
+		tailCount       int
+		selector        string
+	)
+	parsingFlags := true
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if parsingFlags {
+			switch {
+			case arg == "--":
+				parsingFlags = false
+				continue
+			case arg == "-h" || arg == "--help":
+				fmt.Fprintln(stdout, "usage: knit logs [--list] [--json] [--thoughts] [--tail N] [session-id]")
+				return nil
+			case arg == "--list":
+				listMode = true
+				continue
+			case arg == "--json":
+				jsonMode = true
+				continue
+			case arg == "--thoughts":
+				includeThoughts = true
+				continue
+			case arg == "--tail":
+				if i+1 >= len(args) {
+					return errors.New("--tail requires a positive integer")
+				}
+				i++
+				n, err := strconv.Atoi(args[i])
+				if err != nil || n <= 0 {
+					return fmt.Errorf("invalid --tail value %q: expected positive integer", args[i])
+				}
+				tailCount = n
+				continue
+			case strings.HasPrefix(arg, "--tail="):
+				raw := strings.TrimPrefix(arg, "--tail=")
+				n, err := strconv.Atoi(raw)
+				if err != nil || n <= 0 {
+					return fmt.Errorf("invalid --tail value %q: expected positive integer", raw)
+				}
+				tailCount = n
+				continue
+			case strings.HasPrefix(arg, "-"):
+				return fmt.Errorf("unknown logs flag %q", arg)
+			}
+		}
+		if selector != "" {
+			return fmt.Errorf("unexpected extra logs argument %q", arg)
+		}
+		selector = arg
+	}
+
+	if listMode {
+		if selector != "" {
+			return fmt.Errorf("unexpected session argument %q with --list", selector)
+		}
+		summaries, err := store.List()
+		if err != nil {
+			return err
+		}
+		if jsonMode {
+			if summaries == nil {
+				summaries = []transcript.SessionSummary{}
+			}
+			raw, err := json.Marshal(summaries)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, string(raw))
+			return err
+		}
+		if len(summaries) == 0 {
+			fmt.Fprintln(stdout, "No transcripts found.")
+			return nil
+		}
+		for _, s := range summaries {
+			fmt.Fprintf(stdout, "%s  %s  %d prompts  %s\n",
+				s.SessionID,
+				s.UpdatedAt.Local().Format("2006-01-02 15:04:05"),
+				s.PromptCount,
+				formatBytes(s.SizeBytes),
+			)
+		}
+		return nil
+	}
+
+	target := selector
+	if target == "" {
+		target = "latest"
+	}
+	entries, err := store.ReadSession(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && selector == "" {
+			fmt.Fprintln(stdout, "No transcripts found.")
+			return nil
+		}
+		return err
+	}
+	if tailCount > 0 && len(entries) > tailCount {
+		entries = entries[len(entries)-tailCount:]
+	}
+	if jsonMode {
+		for _, e := range entries {
+			raw, mErr := json.Marshal(e)
+			if mErr != nil {
+				return mErr
+			}
+			if _, wErr := fmt.Fprintln(stdout, string(raw)); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+	_, err = io.WriteString(stdout, transcript.FormatHuman(entries, includeThoughts))
+	return err
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
 func printUsage() {
 	fmt.Print(`knit — runtime CLI for the knit NixOS desktop
 
@@ -1277,6 +1426,7 @@ Usage:
   knit dev [shell-dir]
   knit run [shell-dir]
   knit ask [--image <path>]... <prompt>
+  knit logs [--list] [--json] [--thoughts] [--tail N] [session-id]
   knit user <init|status|preview|keep [message]|undo>
   knit version
 `)

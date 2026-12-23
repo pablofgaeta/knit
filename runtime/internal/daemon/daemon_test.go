@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
+	"github.com/pablofgaeta/knit/runtime/internal/config"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/policy"
+	"github.com/pablofgaeta/knit/runtime/internal/transcript"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 )
 
@@ -1140,5 +1142,295 @@ func TestDaemonBroadcastsAuthStatusAndRecoversMidSessionAuthExpiry(t *testing.T)
 	}
 	if authCalls.Load() != 2 || sessionCount.Load() != 2 {
 		t.Fatalf("expected 2 auth calls and 2 sessions, got auth=%d sessions=%d", authCalls.Load(), sessionCount.Load())
+	}
+}
+
+type stubOverlay struct {
+	mu         sync.Mutex
+	previewing bool
+}
+
+func (o *stubOverlay) Status() (userstore.Status, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return userstore.Status{Previewing: o.previewing}, nil
+}
+
+func (o *stubOverlay) Preview(context.Context) (userstore.Status, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.previewing = true
+	return userstore.Status{Previewing: true}, nil
+}
+
+func (o *stubOverlay) Keep(context.Context, string) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.previewing = false
+	return "snap-kept", nil
+}
+
+func (o *stubOverlay) Undo(context.Context) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.previewing = false
+	return "snap-base", nil
+}
+
+func TestTranscriptPersistenceSidecarAttachmentsAndReconnectReplay(t *testing.T) {
+	draftDir := filepath.Join(t.TempDir(), "draft")
+	if err := os.MkdirAll(draftDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptDir := filepath.Join(t.TempDir(), "transcripts")
+	tStore := transcript.NewStore(transcript.Config{Dir: transcriptDir})
+
+	// Create a temporary image attachment to simulate a clipboard paste.
+	srcImg := filepath.Join(t.TempDir(), "clip-test.png")
+	imgPayload := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	if err := os.WriteFile(srcImg, imgPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eval := policy.NewEvaluator(policy.Config{
+		Mode:     config.PolicyDraft,
+		DraftDir: draftDir,
+	})
+
+	ov := &stubOverlay{}
+	var digestCalls atomic.Int32
+	var reloadCount atomic.Int32
+
+	factory := newFakeACPFactory(func(srv *fakeACPServer) {
+		for {
+			msg, ok := srv.read()
+			if !ok {
+				return
+			}
+			switch msg.Method {
+			case "initialize":
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "mock", "version": "1"}},
+				})
+			case "session/new":
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"sessionId": "sess-replay-1"},
+				})
+			case "session/prompt":
+				// 1. Auto-approved read inside draft.
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "p-auto",
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-1",
+							"title":      "Read prefs",
+							"kind":       "read",
+							"locations":  []map[string]any{{"path": filepath.Join(draftDir, "prefs.json")}},
+						},
+						"options": []map[string]any{{"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}},
+					},
+				})
+				if _, ok := srv.read(); !ok {
+					return
+				}
+
+				// 2. Escalated execute requiring interactive approval.
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "p-ask",
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-2",
+							"title":      "Run shell command",
+							"kind":       "execute",
+						},
+						"options": []map[string]any{{"optionId": "allow-exec", "name": "Allow", "kind": "allow_once"}},
+					},
+				})
+				if _, ok := srv.read(); !ok {
+					return
+				}
+
+				// 3. Stream tool updates + message chunks.
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-2",
+							"title":         "Run shell command",
+							"status":        "in_progress",
+						},
+					},
+				})
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "tc-2",
+							"status":        "completed",
+						},
+					},
+				})
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Updated "},
+						},
+					},
+				})
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-replay-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "prefs."},
+						},
+					},
+				})
+				srv.write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	})
+
+	sock := startTestServer(t, Config{
+		AgentFactory: factory,
+		Policy:       eval,
+		AutoPreview:  true,
+		DigestFn: func() (userstore.TreeDigest, error) {
+			if digestCalls.Add(1) == 1 {
+				return userstore.TreeDigest{Entries: map[string]string{"prefs.json": "v1"}}, nil
+			}
+			return userstore.TreeDigest{Entries: map[string]string{"prefs.json": "v2"}}, nil
+		},
+		Overlay: ov,
+		OnOverlayChanged: func(context.Context, userstore.OverlayChanges) {
+			reloadCount.Add(1)
+		},
+		Transcripts: tStore,
+	})
+
+	conn, r := dialUnix(t, sock)
+	defer conn.Close()
+	_ = readEvent(t, r) // initial state
+
+	sendCmd(t, conn, Command{Type: "prompt", Text: "update prefs", Images: []string{srcImg}})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "permission_request" {
+			sendCmd(t, conn, Command{Type: "permission", RequestID: ev.RequestID, OptionID: "allow-exec"})
+		}
+		if ev.Type == "prompt_done" {
+			if ev.Error != "" {
+				t.Fatalf("prompt failed: %s", ev.Error)
+			}
+			break
+		}
+	}
+
+	// Delete the original temporary image to verify the sidecar copy survives.
+	if err := os.Remove(srcImg); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := tStore.ReadSession("latest")
+	if err != nil {
+		t.Fatalf("ReadSession(latest) failed: %v", err)
+	}
+	seenTypes := make(map[string]int)
+	var persistedImg string
+	var policyAllow, policyPrompt int
+	for _, e := range entries {
+		seenTypes[e.Type]++
+		if e.Type == "prompt_started" && len(e.Images) == 1 {
+			persistedImg = e.Images[0]
+		}
+		if e.Type == "policy_decision" && e.Allowed != nil {
+			if *e.Allowed {
+				policyAllow++
+			} else {
+				policyPrompt++
+			}
+		}
+	}
+	for _, wantType := range []string{"prompt_started", "policy_decision", "permission_resolved", "update", "auto_preview", "prompt_done"} {
+		if seenTypes[wantType] == 0 {
+			t.Errorf("missing expected transcript entry type %q (seen=%v)", wantType, seenTypes)
+		}
+	}
+	if policyAllow != 1 || policyPrompt != 1 {
+		t.Errorf("got policy allow=%d prompt=%d, want 1 and 1", policyAllow, policyPrompt)
+	}
+	if persistedImg == "" || persistedImg == srcImg {
+		t.Fatalf("expected sidecar image path, got %q", persistedImg)
+	}
+	if gotBytes, err := os.ReadFile(persistedImg); err != nil || string(gotBytes) != string(imgPayload) {
+		t.Fatalf("sidecar image missing or corrupted: err=%v", err)
+	}
+	if reloadCount.Load() != 1 {
+		t.Fatalf("expected 1 auto-preview reload, got %d", reloadCount.Load())
+	}
+
+	// Second client connects: must receive state first, then history replay.
+	conn2, r2 := dialUnix(t, sock)
+	defer conn2.Close()
+	evState := readEvent(t, r2)
+	if evState.Type != "state" || evState.SessionID != "sess-replay-1" {
+		t.Fatalf("expected initial state for sess-replay-1, got %+v", evState)
+	}
+	evHist := readEvent(t, r2)
+	if evHist.Type != "history" || evHist.SessionID != "sess-replay-1" || len(evHist.Messages) != 2 {
+		t.Fatalf("expected history with 2 messages, got %+v", evHist)
+	}
+	if evHist.Messages[0].Role != "user" || evHist.Messages[0].Text != "update prefs" || len(evHist.Messages[0].Images) != 1 || evHist.Messages[0].Images[0] != persistedImg {
+		t.Fatalf("unexpected replayed user message: %+v", evHist.Messages[0])
+	}
+	if evHist.Messages[1].Role != "assistant" || evHist.Messages[1].Text != "Updated prefs." || len(evHist.Messages[1].Tools) != 1 || evHist.Messages[1].Tools[0].Status != "completed" {
+		t.Fatalf("unexpected replayed assistant message: %+v", evHist.Messages[1])
+	}
+
+	// Reset clears active session: third client must receive state without history.
+	sendCmd(t, conn, Command{Type: "reset"})
+	for {
+		ev := readEvent(t, r)
+		if ev.Type == "state" && ev.SessionID == "" {
+			break
+		}
+	}
+	conn3, r3 := dialUnix(t, sock)
+	defer conn3.Close()
+	ev3 := readEvent(t, r3)
+	if ev3.Type != "state" || ev3.SessionID != "" {
+		t.Fatalf("expected empty state after reset, got %+v", ev3)
+	}
+	// Send status to confirm no history event was queued before it.
+	sendCmd(t, conn3, Command{Type: "status"})
+	ev3Next := readEvent(t, r3)
+	if ev3Next.Type != "state" {
+		t.Fatalf("expected state without stale history after reset, got %+v", ev3Next)
 	}
 }

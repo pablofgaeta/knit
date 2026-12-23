@@ -21,6 +21,7 @@ import (
 	"github.com/pablofgaeta/knit/runtime/internal/execx"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/theme"
+	"github.com/pablofgaeta/knit/runtime/internal/transcript"
 )
 
 func TestPromptTerminalPermissionConcurrentSerialization(t *testing.T) {
@@ -468,6 +469,91 @@ func TestApplyThemeRoutesThroughShellIPCAndHonorsOSOnly(t *testing.T) {
 		joined := strings.Join(r.calls, "\n")
 		if !strings.Contains(joined, "dconf write /org/gnome/desktop/interface/color-scheme 'prefer-light'") {
 			t.Fatalf("expected dconf fallback when qs fails, got:\n%s", joined)
+		}
+	})
+}
+
+func TestRunLogsIO(t *testing.T) {
+	t.Parallel()
+
+	store := transcript.NewStore(transcript.Config{Dir: filepath.Join(t.TempDir(), "transcripts")})
+
+	t.Run("empty store prints friendly message", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runLogsIO(store, nil, &buf); err != nil {
+			t.Fatalf("runLogsIO empty: %v", err)
+		}
+		if !strings.Contains(buf.String(), "No transcripts found.") {
+			t.Fatalf("unexpected empty output: %q", buf.String())
+		}
+	})
+
+	allow := true
+	for _, e := range []transcript.Entry{
+		{Type: "prompt_started", SessionID: "sess-a", PromptText: "check theme"},
+		{Type: "update", SessionID: "sess-a", Update: &transcript.UpdateRecord{Kind: "agent_thought_chunk", Text: "thinking"}},
+		{Type: "policy_decision", SessionID: "sess-a", ToolKind: "read", ToolTitle: "Read prefs", Allowed: &allow, Reason: "within draft"},
+		{Type: "update", SessionID: "sess-a", Update: &transcript.UpdateRecord{Kind: "agent_message_chunk", Text: "Done."}},
+		{Type: "prompt_done", SessionID: "sess-a", StopReason: "end_turn"},
+	} {
+		if err := store.Append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("list shows session summary", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runLogsIO(store, []string{"--list"}, &buf); err != nil {
+			t.Fatalf("--list failed: %v", err)
+		}
+		if !strings.Contains(buf.String(), "sess-a") || !strings.Contains(buf.String(), "1 prompts") {
+			t.Fatalf("unexpected --list output:\n%s", buf.String())
+		}
+	})
+
+	t.Run("human timeline omits thoughts by default and includes with flag", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runLogsIO(store, nil, &buf); err != nil {
+			t.Fatalf("default logs failed: %v", err)
+		}
+		if strings.Contains(buf.String(), "THOUGHT:") || !strings.Contains(buf.String(), "Done.") || !strings.Contains(buf.String(), "POLICY allow") {
+			t.Fatalf("unexpected default output:\n%s", buf.String())
+		}
+
+		buf.Reset()
+		if err := runLogsIO(store, []string{"--thoughts", "sess-a"}, &buf); err != nil {
+			t.Fatalf("--thoughts failed: %v", err)
+		}
+		if !strings.Contains(buf.String(), "THOUGHT:") || !strings.Contains(buf.String(), "thinking") {
+			t.Fatalf("expected THOUGHT output, got:\n%s", buf.String())
+		}
+	})
+
+	t.Run("json and tail emit bounded NDJSON", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runLogsIO(store, []string{"--json", "--tail", "2"}, &buf); err != nil {
+			t.Fatalf("--json --tail failed: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("got %d NDJSON lines, want 2:\n%s", len(lines), buf.String())
+		}
+		var last transcript.Entry
+		if err := json.Unmarshal([]byte(lines[1]), &last); err != nil || last.Type != "prompt_done" {
+			t.Fatalf("unexpected last NDJSON line: %q (err=%v)", lines[1], err)
+		}
+	})
+
+	t.Run("missing named session and bad flags return errors", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runLogsIO(store, []string{"nonexistent"}, &buf); err == nil {
+			t.Fatal("expected error for missing named session")
+		}
+		if err := runLogsIO(store, []string{"--tail", "0"}, &buf); err == nil {
+			t.Fatal("expected error for --tail 0")
+		}
+		if err := runLogsIO(store, []string{"--bogus"}, &buf); err == nil {
+			t.Fatal("expected error for unknown flag")
 		}
 	})
 }

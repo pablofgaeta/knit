@@ -33,6 +33,7 @@ func TestResolveRespectsXDGEnvVars(t *testing.T) {
 		{"HistoryFile", layout.HistoryFile(), filepath.Join(dataHome, "knit", "history.json")},
 		{"StateFile", layout.StateFile(), filepath.Join(stateHome, "knit", "state.json")},
 		{"OverlayStatusFile", layout.OverlayStatusFile(), filepath.Join(stateHome, "knit", "overlay.json")},
+		{"TranscriptsDir", layout.TranscriptsDir(), filepath.Join(stateHome, "knit", "transcripts")},
 		{"DevPathFile", layout.DevPathFile(), filepath.Join(runtimeDir, "knit", "knit-dev.path")},
 		{"SocketFile", layout.SocketFile(), filepath.Join(runtimeDir, "knit", "knit.sock")},
 	}

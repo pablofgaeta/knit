@@ -458,6 +458,28 @@ ShellRoot {
                 Theme.successSoft !== undefined && Theme.successSoft.a > 0 && Theme.successSoft.a < 1 &&
                 Theme.warningSoft !== undefined && Theme.warningSoft.a > 0 && Theme.warningSoft.a < 1;
 
+            // 12. History replay populates messages without duplicates on reconnect
+            const historyEv = JSON.stringify({
+                type: "history",
+                sessionId: "s2",
+                messages: [
+                    { role: "user", text: "hello replay", images: ["/tmp/clip.png"] },
+                    { role: "assistant", text: "hi back", tools: [{ id: "t1", title: "Read prefs", status: "completed" }] }
+                ]
+            });
+            Agent.handleEvent(historyEv);
+            results.historyCount1 = Agent.messages.count;
+            results.historyUserText = Agent.messages.count > 0 ? Agent.messages.get(0).text : "";
+            results.historyUserImages = Agent.messages.count > 0 ? Agent.messages.get(0).imagesJson : "";
+            results.historyAssistantText = Agent.messages.count > 1 ? Agent.messages.get(1).text : "";
+            results.historyAssistantTools = Agent.messages.count > 1 ? Agent.messages.get(1).toolsJson : "";
+            // Replaying again replaces cleanly instead of duplicating
+            Agent.handleEvent(historyEv);
+            results.historyCount2 = Agent.messages.count;
+            // Empty history is a no-op and preserves existing messages
+            Agent.handleEvent(JSON.stringify({ type: "history", sessionId: "s2", messages: [] }));
+            results.historyAfterEmpty = Agent.messages.count;
+
             console.log("QML_RESULTS:" + JSON.stringify(results));
             Qt.quit();
         }
@@ -515,6 +537,13 @@ expected = {
     "beforeSessionSwitch": "done",
     "afterSessionSwitch": "",
     "hasSuccessToken": True,
+    "historyCount1": 2,
+    "historyUserText": "hello replay",
+    "historyUserImages": '["/tmp/clip.png"]',
+    "historyAssistantText": "hi back",
+    "historyAssistantTools": '[{"id":"t1","title":"Read prefs","status":"completed"}]',
+    "historyCount2": 2,
+    "historyAfterEmpty": 2,
 }
 for k, want in expected.items():
     got = payload.get(k)

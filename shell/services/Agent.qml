@@ -432,6 +432,29 @@ Singleton {
             break;
         }
 
+        case "history": {
+            if (root._localPromptPending)
+                break;
+            if (ev.sessionId && root.sessionId && ev.sessionId !== root.sessionId)
+                break;
+            const list = Array.isArray(ev.messages) ? ev.messages : [];
+            if (list.length === 0)
+                break;
+            messagesModel.clear();
+            for (let i = 0; i < list.length; i++) {
+                const m = list[i];
+                if (!m || !m.role)
+                    continue;
+                messagesModel.append({
+                    role: String(m.role),
+                    text: String(m.text || ""),
+                    imagesJson: JSON.stringify(Array.isArray(m.images) ? m.images : []),
+                    toolsJson: JSON.stringify(Array.isArray(m.tools) ? m.tools : [])
+                });
+            }
+            break;
+        }
+
         case "prompt_started":
             root.completionState = "";
             root.busy = true;

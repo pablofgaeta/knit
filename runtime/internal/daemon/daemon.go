@@ -21,6 +21,7 @@ import (
 	"github.com/pablofgaeta/knit/runtime/internal/acp"
 	"github.com/pablofgaeta/knit/runtime/internal/paths"
 	"github.com/pablofgaeta/knit/runtime/internal/policy"
+	"github.com/pablofgaeta/knit/runtime/internal/transcript"
 	"github.com/pablofgaeta/knit/runtime/internal/userstore"
 )
 
@@ -59,6 +60,7 @@ type Config struct {
 	LatestSnapshotDigestFn func() (userstore.TreeDigest, error)
 	Overlay                OverlayController
 	OnOverlayChanged       func(context.Context, userstore.OverlayChanges)
+	Transcripts            *transcript.Store
 }
 
 // Command is an NDJSON request sent by a socket client (QML shell or `knit ask`).
@@ -91,32 +93,33 @@ type PendingAuth struct {
 
 // Event is an NDJSON message broadcast by the daemon to connected clients.
 type Event struct {
-	Type               string                  `json:"type"`
-	SessionID          string                  `json:"sessionId,omitempty"`
-	Busy               bool                    `json:"busy,omitempty"`
-	AgentName          string                  `json:"agentName,omitempty"`
-	AgentVersion       string                  `json:"agentVersion,omitempty"`
-	Previewing         bool                    `json:"previewing,omitempty"`
-	ActiveSnapshot     string                  `json:"activeSnapshot,omitempty"`
-	LastRecovery       string                  `json:"lastRecovery,omitempty"`
-	PendingPermission  *PendingPermission      `json:"pendingPermission,omitempty"`
-	PendingPermissions []PendingPermission     `json:"pendingPermissions,omitempty"`
-	PendingAuth        *PendingAuth            `json:"pendingAuth,omitempty"`
-	PromptText         string                  `json:"promptText,omitempty"`
-	Update             *acp.SessionUpdate      `json:"update,omitempty"`
-	RequestID          string                  `json:"requestId,omitempty"`
-	ToolCall           *acp.PermissionToolCall `json:"toolCall,omitempty"`
-	Options            []acp.PermissionOption  `json:"options,omitempty"`
-	StopReason         string                  `json:"stopReason,omitempty"`
-	Kind               string                  `json:"kind,omitempty"`
-	Recovery           string                  `json:"recovery,omitempty"`
-	StderrTail         string                  `json:"stderrTail,omitempty"`
-	Authenticating     bool                    `json:"authenticating,omitempty"`
-	AuthMethod         string                  `json:"authMethod,omitempty"`
-	AuthName           string                  `json:"authName,omitempty"`
-	AuthMethods        []acp.AuthMethod        `json:"authMethods,omitempty"`
-	Description        string                  `json:"description,omitempty"`
-	Error              string                  `json:"error,omitempty"`
+	Type               string                     `json:"type"`
+	SessionID          string                     `json:"sessionId,omitempty"`
+	Busy               bool                       `json:"busy,omitempty"`
+	AgentName          string                     `json:"agentName,omitempty"`
+	AgentVersion       string                     `json:"agentVersion,omitempty"`
+	Previewing         bool                       `json:"previewing,omitempty"`
+	ActiveSnapshot     string                     `json:"activeSnapshot,omitempty"`
+	LastRecovery       string                     `json:"lastRecovery,omitempty"`
+	PendingPermission  *PendingPermission         `json:"pendingPermission,omitempty"`
+	PendingPermissions []PendingPermission        `json:"pendingPermissions,omitempty"`
+	PendingAuth        *PendingAuth               `json:"pendingAuth,omitempty"`
+	PromptText         string                     `json:"promptText,omitempty"`
+	Update             *acp.SessionUpdate         `json:"update,omitempty"`
+	RequestID          string                     `json:"requestId,omitempty"`
+	ToolCall           *acp.PermissionToolCall    `json:"toolCall,omitempty"`
+	Options            []acp.PermissionOption     `json:"options,omitempty"`
+	StopReason         string                     `json:"stopReason,omitempty"`
+	Kind               string                     `json:"kind,omitempty"`
+	Recovery           string                     `json:"recovery,omitempty"`
+	StderrTail         string                     `json:"stderrTail,omitempty"`
+	Authenticating     bool                       `json:"authenticating,omitempty"`
+	AuthMethod         string                     `json:"authMethod,omitempty"`
+	AuthName           string                     `json:"authName,omitempty"`
+	AuthMethods        []acp.AuthMethod           `json:"authMethods,omitempty"`
+	Description        string                     `json:"description,omitempty"`
+	Messages           []transcript.ReplayMessage `json:"messages,omitempty"`
+	Error              string                     `json:"error,omitempty"`
 }
 
 type clientConn struct {
@@ -216,7 +219,8 @@ type Server struct {
 	clientsClosed bool
 	clients       map[*clientConn]struct{}
 
-	// Lock ordering: broadcastMu -> stateMu -> clientsMu.
+	// Lock ordering: broadcastMu -> stateMu -> clientsMu, and broadcastMu -> Transcripts.mu.
+	// Never call recordTranscript or persistAttachments while holding stateMu.
 	broadcastMu sync.Mutex
 
 	stateMu         sync.Mutex
@@ -304,21 +308,44 @@ func (s *Server) Serve(ctx context.Context) error {
 
 // NotifyWatchdog broadcasts a supervisor crash-loop or recovery event to connected clients.
 func (s *Server) NotifyWatchdog(kind, recovery, stderrTail string) {
+	s.broadcastMu.Lock()
+	s.stateMu.Lock()
+	sid := s.sessionID
+	s.stateMu.Unlock()
+	if sid != "" {
+		s.recordTranscript(transcript.Entry{
+			Type:      "watchdog",
+			SessionID: sid,
+			Kind:      kind,
+			Recovery:  recovery,
+		})
+	}
 	s.broadcast(Event{
 		Type:       "watchdog",
 		Kind:       kind,
 		Recovery:   recovery,
 		StderrTail: stderrTail,
 	})
-	s.broadcastState()
+	s.broadcast(s.snapshotState())
+	s.broadcastMu.Unlock()
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	cc := newClientConn(conn)
-	// Enqueue initial state snapshot and register client under broadcastMu so
-	// no concurrent state broadcast is missed or ordered before initial state.
+	// Enqueue initial state snapshot (plus active-session history replay) and register
+	// client under broadcastMu so no concurrent update or state broadcast can race or duplicate.
 	s.broadcastMu.Lock()
-	cc.send(s.snapshotState())
+	st := s.snapshotState()
+	cc.send(st)
+	if s.cfg.Transcripts != nil && st.SessionID != "" {
+		if msgs, err := s.cfg.Transcripts.ReplayTurns(st.SessionID, transcript.DefaultMaxReplayTurns); err == nil && len(msgs) > 0 {
+			cc.send(Event{
+				Type:      "history",
+				SessionID: st.SessionID,
+				Messages:  msgs,
+			})
+		}
+	}
 	added := s.addClient(cc)
 	s.broadcastMu.Unlock()
 	if !added {
@@ -462,6 +489,7 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 
 		client, sessionID, gen, promptErr = s.ensureSession(promptCtx)
 		if promptErr == nil {
+			persistedImages := s.persistAttachments(sessionID, images)
 			s.broadcastMu.Lock()
 			s.stateMu.Lock()
 			stillActive := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed
@@ -470,6 +498,12 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 				s.broadcastMu.Unlock()
 				return
 			}
+			s.recordTranscript(transcript.Entry{
+				Type:       "prompt_started",
+				SessionID:  sessionID,
+				PromptText: text,
+				Images:     persistedImages,
+			})
 			s.broadcast(s.snapshotState())
 			s.broadcast(Event{
 				Type:       "prompt_started",
@@ -514,12 +548,19 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 						err = err2
 					} else {
 						client, sessionID, gen = client2, sid2, gen2
+						retryImages := s.persistAttachments(sessionID, persistedImages)
 						s.broadcastMu.Lock()
 						s.stateMu.Lock()
 						cancelled := s.promptCancelled
 						stillOK := s.activePromptID == myPromptID && s.sessionGen == gen && !s.closed && !cancelled
 						s.stateMu.Unlock()
 						if stillOK {
+							s.recordTranscript(transcript.Entry{
+								Type:       "prompt_started",
+								SessionID:  sessionID,
+								PromptText: text,
+								Images:     retryImages,
+							})
 							s.broadcast(s.snapshotState())
 						}
 						s.broadcastMu.Unlock()
@@ -546,16 +587,31 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 						if afterDigest, dErr := s.cfg.DigestFn(); dErr == nil {
 							if diff := userstore.DiffDigests(beforeDigest, afterDigest); diff.Any() {
 								previewOK := false
+								reloaded := false
+								previewErrMsg := ""
 								if st, stErr := s.cfg.Overlay.Status(); stErr == nil {
 									if st.Previewing {
 										previewOK = true
 									} else if _, pErr := s.cfg.Overlay.Preview(promptCtx); pErr == nil {
 										previewOK = true
+									} else {
+										previewErrMsg = pErr.Error()
 									}
+								} else {
+									previewErrMsg = stErr.Error()
 								}
 								if previewOK && s.cfg.OnOverlayChanged != nil {
 									s.cfg.OnOverlayChanged(promptCtx, diff)
+									reloaded = true
 								}
+								s.recordTranscript(transcript.Entry{
+									Type:       "auto_preview",
+									SessionID:  sessionID,
+									PreviewOK:  &previewOK,
+									Reloaded:   &reloaded,
+									Categories: overlayCategories(diff),
+									Error:      previewErrMsg,
+								})
 							}
 						}
 					}
@@ -597,6 +653,14 @@ func (s *Server) startPrompt(ctx context.Context, cc *clientConn, text string, i
 			}
 			if promptErr != nil {
 				doneEv.Error = promptErr.Error()
+			}
+			if sessionID != "" {
+				s.recordTranscript(transcript.Entry{
+					Type:       "prompt_done",
+					SessionID:  sessionID,
+					StopReason: stopReason,
+					Error:      doneEv.Error,
+				})
 			}
 			s.broadcast(doneEv)
 			s.broadcast(s.snapshotState())
@@ -890,31 +954,72 @@ func (s *Server) resetSession() {
 }
 
 func (s *Server) onAgentUpdate(gen uint64, u acp.SessionUpdate) {
+	s.broadcastMu.Lock()
 	s.stateMu.Lock()
 	stale := s.sessionGen != gen || s.closed
+	sid := u.SessionID
+	if sid == "" {
+		sid = s.sessionID
+	}
 	s.stateMu.Unlock()
 	if stale {
+		s.broadcastMu.Unlock()
 		return
+	}
+	if sid != "" {
+		s.recordTranscript(transcript.Entry{
+			Type:      "update",
+			SessionID: sid,
+			Update:    transcript.SanitizeUpdate(u),
+		})
 	}
 	s.broadcast(Event{
 		Type:      "update",
-		SessionID: u.SessionID,
+		SessionID: sid,
 		Update:    &u,
 	})
+	s.broadcastMu.Unlock()
 }
 
 func (s *Server) onAgentPermission(gen uint64, ctx context.Context, req acp.PermissionRequest) (acp.PermissionResponse, error) {
 	s.stateMu.Lock()
 	stale := s.sessionGen != gen || s.closed
+	sid := req.SessionID
+	if sid == "" {
+		sid = s.sessionID
+	}
 	s.stateMu.Unlock()
 	if stale {
 		return acp.CancelPermission(), nil
 	}
 
 	if s.cfg.Policy != nil {
-		if dec := s.cfg.Policy.Evaluate(req); dec.Allow {
+		dec := s.cfg.Policy.Evaluate(req)
+		allowed := dec.Allow
+		s.recordTranscript(transcript.Entry{
+			Type:      "policy_decision",
+			SessionID: sid,
+			ToolKind:  req.ToolCall.Kind,
+			ToolTitle: req.ToolCall.Title,
+			Locations: req.ToolCall.Locations,
+			Allowed:   &allowed,
+			OptionID:  dec.OptionID,
+			Reason:    dec.Reason,
+		})
+		if dec.Allow {
 			return acp.SelectPermission(dec.OptionID), nil
 		}
+	} else {
+		allowed := false
+		s.recordTranscript(transcript.Entry{
+			Type:      "policy_decision",
+			SessionID: sid,
+			ToolKind:  req.ToolCall.Kind,
+			ToolTitle: req.ToolCall.Title,
+			Locations: req.ToolCall.Locations,
+			Allowed:   &allowed,
+			Reason:    "no policy evaluator configured",
+		})
 	}
 
 	seq := s.permSeq.Add(1)
@@ -949,12 +1054,27 @@ func (s *Server) onAgentPermission(gen uint64, ctx context.Context, req acp.Perm
 
 	select {
 	case resp := <-ch:
+		s.recordTranscript(transcript.Entry{
+			Type:      "permission_resolved",
+			SessionID: sid,
+			RequestID: reqID,
+			ToolTitle: req.ToolCall.Title,
+			OptionID:  resp.Outcome.OptionID,
+			Cancelled: resp.Outcome.Outcome != "selected",
+		})
 		s.broadcastState()
 		return resp, nil
 	case <-ctx.Done():
 		s.stateMu.Lock()
 		delete(s.pendingPerms, reqID)
 		s.stateMu.Unlock()
+		s.recordTranscript(transcript.Entry{
+			Type:      "permission_resolved",
+			SessionID: sid,
+			RequestID: reqID,
+			ToolTitle: req.ToolCall.Title,
+			Cancelled: true,
+		})
 		s.broadcastState()
 		return acp.CancelPermission(), nil
 	}
@@ -1172,6 +1292,49 @@ func (s *Server) handleOverlay(ctx context.Context, action, message string) erro
 		s.cfg.OnOverlayChanged(ctx, userstore.FullReloadChanges())
 	}
 	return nil
+}
+
+func (s *Server) recordTranscript(entry transcript.Entry) {
+	if s.cfg.Transcripts == nil || strings.TrimSpace(entry.SessionID) == "" {
+		return
+	}
+	if err := s.cfg.Transcripts.Append(entry); err != nil {
+		fmt.Fprintf(os.Stderr, "knit: transcript append error: %v\n", err)
+	}
+}
+
+func (s *Server) persistAttachments(sessionID string, images []string) []string {
+	if len(images) == 0 {
+		return nil
+	}
+	if s.cfg.Transcripts == nil || strings.TrimSpace(sessionID) == "" {
+		return append([]string(nil), images...)
+	}
+	persisted, err := s.cfg.Transcripts.PersistAttachments(sessionID, images)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "knit: transcript attachment error: %v\n", err)
+	}
+	return persisted
+}
+
+func overlayCategories(ch userstore.OverlayChanges) []string {
+	var out []string
+	if ch.Prefs {
+		out = append(out, "prefs")
+	}
+	if ch.Widgets {
+		out = append(out, "widgets")
+	}
+	if ch.Overrides {
+		out = append(out, "overrides")
+	}
+	if ch.Compositor {
+		out = append(out, "compositor")
+	}
+	if ch.Other {
+		out = append(out, "other")
+	}
+	return out
 }
 
 func (s *Server) broadcastState() {
